@@ -61,7 +61,8 @@ The GitHub token is stored in browser local storage and used to load
 repositories in the background. Scripts running on this site, including
 injected scripts, can access it. Signing out removes the stored token. If a
 signed-in account has no token, GitHub authorization opens in the current tab
-without signing the user out. If a token expires, use **Reconnect GitHub**.
+without signing the user out. If GitHub reports that a token has expired, the
+user is signed out and can sign in again.
 Selecting the same repository again imports newly added remote files and updates
 the comparison base; previously deleted local files remain deleted. Import is read-only.
 

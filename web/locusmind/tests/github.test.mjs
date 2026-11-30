@@ -3,6 +3,7 @@ import { afterEach, test } from "node:test";
 import {
   listGithubRepositories,
   createGithubRepository,
+  GithubAuthorizationError,
   importGithubRepository,
   loadGithubToken,
   loadSelectedRepository,
@@ -51,7 +52,7 @@ test("lists all repository pages using the GitHub token", async () => {
 
 test("surfaces API errors and invalid responses", async () => {
   globalThis.fetch = async () => new Response(null, { status: 401 });
-  await assert.rejects(listGithubRepositories("expired", new AbortController().signal), /authorization expired/i);
+  await assert.rejects(listGithubRepositories("expired", new AbortController().signal), GithubAuthorizationError);
   globalThis.fetch = async () => new Response(JSON.stringify([{ id: 1 }]));
   await assert.rejects(listGithubRepositories("token", new AbortController().signal));
 });
@@ -75,7 +76,7 @@ test("creates an empty repository with the requested visibility", async () => {
 
 test("reports repository creation errors and uncertain responses", async () => {
   globalThis.fetch = async () => new Response(null, { status: 401 });
-  await assert.rejects(createGithubRepository("token", "repo", false, new AbortController().signal), /authorization expired/i);
+  await assert.rejects(createGithubRepository("token", "repo", false, new AbortController().signal), GithubAuthorizationError);
   globalThis.fetch = async () => new Response(null, { status: 422 });
   await assert.rejects(createGithubRepository("token", "repo", false, new AbortController().signal), /HTTP 422/);
   globalThis.fetch = async () => new Response(JSON.stringify({ id: 1 }), { status: 201 });
@@ -175,6 +176,22 @@ test("imports an empty repository without inventing a commit", async () => {
 function file(path, content) {
   return { id: crypto.randomUUID(), path, type: "markdown", content, updatedAt: new Date().toISOString() };
 }
+
+test("import and sync distinguish expired authorization from other GitHub failures", async () => {
+  const base = { repository: repository(1), branch: "main", commit: "commit1", files: [] };
+  for (const status of [401, 403]) {
+    globalThis.fetch = async () => new Response(null, { status });
+    for (const operation of [
+      () => importGithubRepository(repository(1), "token", new AbortController().signal),
+      () => syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal),
+    ]) {
+      await assert.rejects(operation(), (error) => {
+        assert.equal(error instanceof GithubAuthorizationError, status === 401);
+        return true;
+      });
+    }
+  }
+});
 
 test("sync commits reviewed additions, edits and deletions without replacing unrelated files", async () => {
   const base = {
@@ -336,6 +353,42 @@ test("sync reports a partial initialization if the remaining commit fails", asyn
     throw new Error(`Unexpected request ${url}`);
   };
   await assert.rejects(syncGithubWorkspace(base, [file("first.md", "one"), file("second.md", "two")], "token", new AbortController().signal), /first file was committed.*remaining sync.*reselect/i);
+});
+
+test("sync preserves authorization errors and recovery warnings at write stages", async () => {
+  const first = file("first.md", "one");
+  const second = file("second.md", "two");
+  for (const stage of ["initialize", "remaining", "update"]) {
+    const base = {
+      repository: repository(1), branch: "main",
+      commit: stage === "update" ? "commit1" : null, files: [],
+    };
+    let metadataCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (url.endsWith("/repos/owner/repo-1")) {
+        if (stage === "remaining" && metadataCalls++ > 0) return new Response(null, { status: 401 });
+        return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
+      }
+      if (url.endsWith("/git/ref/heads/main")) return stage === "update"
+        ? new Response(JSON.stringify({ object: { sha: "commit1" } }))
+        : new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
+      if (url.endsWith("/contents/first.md")) return stage === "initialize"
+        ? new Response(null, { status: 401 })
+        : new Response(JSON.stringify({ commit: { sha: "initial", parents: [] } }));
+      if (url.endsWith("/git/commits/commit1")) return new Response(JSON.stringify({ tree: { sha: "tree1" } }));
+      if (url.endsWith("/git/trees/tree1?recursive=1")) return new Response(JSON.stringify({ truncated: false, tree: [] }));
+      if (url.endsWith("/git/trees")) return new Response(JSON.stringify({ sha: "tree2" }));
+      if (url.endsWith("/git/commits")) return new Response(JSON.stringify({ sha: "commit2" }));
+      if (url.endsWith("/git/refs/heads/main")) return new Response(null, { status: 401 });
+      throw new Error(`Unexpected request ${url}`);
+    };
+    await assert.rejects(syncGithubWorkspace(base, [first, second], "token", new AbortController().signal), (error) => {
+      assert.ok(error instanceof GithubAuthorizationError);
+      assert.match(error.message, /authorization expired/i);
+      assert.match(error.message, stage === "remaining" ? /first file was committed/i : /check GitHub before retrying/i);
+      return true;
+    });
+  }
 });
 
 test("sync detects if an empty repository was initialized elsewhere", async () => {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -31,7 +31,7 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { RepositoryPicker } from "./components/RepositoryPicker";
-import { getGithubSyncChanges, importGithubRepository, loadGithubToken, loadSelectedRepository, removeGithubToken, saveGithubToken, syncGithubWorkspace, type SelectedRepository } from "./github";
+import { getGithubSyncChanges, GithubAuthorizationError, importGithubRepository, loadGithubToken, loadSelectedRepository, removeGithubToken, saveGithubToken, syncGithubWorkspace, type SelectedRepository } from "./github";
 import { useGithubRepositories } from "./useGithubRepositories";
 import { ExplorerPanel } from "./explorer/ExplorerPanel";
 import type { Notice } from "./explorer/types";
@@ -56,6 +56,8 @@ export default function App() {
   const [githubSession, setGithubSession] = useState<{ userId: string; token: string } | null>(null);
   const previousUserId = useRef<string | null>(null);
   const attemptedUserId = useRef<string | null>(null);
+  const expirationMessage = useRef<string | null>(null);
+  const expirationSignOutPending = useRef(false);
   const [redirectReady, setRedirectReady] = useState(false);
   const [authorizationPending, setAuthorizationPending] = useState(false);
   const [authorizationError, setAuthorizationError] = useState("");
@@ -101,14 +103,19 @@ export default function App() {
           setGithubSession((current) =>
             current?.userId === nextUser?.uid ? current : nextUser && token ? { userId: nextUser.uid, token } : null,
           );
-          setAuthError("");
+          setAuthError(!nextUser && expirationMessage.current ? expirationMessage.current : "");
         } catch {
           setGithubSession(null);
-          setAuthError("Could not read or remove GitHub access in browser storage.");
+          setAuthError(`${!nextUser && expirationMessage.current ? `${expirationMessage.current} ` : ""}Could not read or remove GitHub access in browser storage.`);
         }
         previousUserId.current = nextUser?.uid ?? null;
         if (nextUser) {
           setShowAuthScreen(false);
+        } else if (expirationMessage.current) {
+          expirationMessage.current = null;
+          attemptedUserId.current = null;
+          setAuthorizationError("");
+          setShowAuthScreen(true);
         }
         setAuthLoading(false);
       },
@@ -130,6 +137,21 @@ export default function App() {
   }
 
   const githubToken = user && githubSession?.userId === user.uid ? githubSession.token : null;
+  const currentGithubSession = useRef(githubSession);
+  currentGithubSession.current = githubSession;
+  const handleAuthorizationExpired = useCallback((message: string) => {
+    if (!user || !githubToken || auth?.currentUser?.uid !== user.uid ||
+        currentGithubSession.current?.userId !== user.uid ||
+        currentGithubSession.current.token !== githubToken || expirationSignOutPending.current) return;
+    expirationSignOutPending.current = true;
+    expirationMessage.current = message;
+    void signOutFromFirebase().catch((error: unknown) => {
+      expirationMessage.current = null;
+      setAuthError(`${message} Could not sign out: ${error instanceof Error ? error.message : "Unknown error."}`);
+    }).finally(() => {
+      expirationSignOutPending.current = false;
+    });
+  }, [user, githubToken]);
   const shouldAuthorize = Boolean(
     user && !githubToken && !authLoading && redirectReady && !signInPending &&
     !authError && !authorizationError && attemptedUserId.current !== user.uid,
@@ -212,6 +234,7 @@ export default function App() {
       githubToken={githubToken}
       authError={authError || authorizationError}
       onReconnect={() => { if (user) reconnectGithub(user); }}
+      onAuthorizationExpired={handleAuthorizationExpired}
       onSignOut={user ? handleSignOut : handleGuestExit}
     />
   );
@@ -281,10 +304,11 @@ type WorkspaceAppProps = {
   githubToken: string | null;
   authError: string;
   onReconnect: () => void;
+  onAuthorizationExpired: (message: string) => void;
   onSignOut: () => void;
 };
 
-function WorkspaceApp({ user, githubToken, authError, onReconnect, onSignOut }: WorkspaceAppProps) {
+function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizationExpired, onSignOut }: WorkspaceAppProps) {
   const userId = user?.uid ?? null;
   const githubRepositories = useGithubRepositories(githubToken);
   const [initialState] = useState(() => loadWorkspace(userId));
@@ -317,6 +341,23 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onSignOut }: 
   });
   const [repository, setRepository] = useState(repositoryState.repository);
   const [repositoryError, setRepositoryError] = useState(repositoryState.error);
+
+  const expireAuthorization = useCallback((message: string) => {
+    if (canPersist) {
+      try {
+        persistWorkspace(userId, workspaceRef.current);
+      } catch {
+        message += " Could not save the latest workspace changes in browser storage.";
+      }
+    } else {
+      message += " The workspace could not be saved because of a storage error.";
+    }
+    onAuthorizationExpired(message);
+  }, [canPersist, onAuthorizationExpired, userId]);
+
+  useEffect(() => {
+    if (githubRepositories.authorizationFailed) expireAuthorization(githubRepositories.error);
+  }, [githubRepositories.authorizationFailed, githubRepositories.error, expireAuthorization]);
 
   useEffect(() => () => {
     importController.current?.abort();
@@ -418,7 +459,8 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onSignOut }: 
         setNotice({ message: `Synced workspace to ${dialog.base.repository.full_name}.` });
       } catch (error) {
         if (!controller.signal.aborted) {
-          setSyncError(error instanceof Error ? error.message : "Could not sync the workspace to GitHub.");
+          if (error instanceof GithubAuthorizationError) expireAuthorization(error.message);
+          else setSyncError(error instanceof Error ? error.message : "Could not sync the workspace to GitHub.");
         }
       } finally {
         syncController.current = null;
@@ -527,6 +569,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onSignOut }: 
               authorizationFailed={githubRepositories.authorizationFailed}
               onRetry={githubRepositories.retry}
               onReconnect={reconnectWorkspace}
+              onAuthorizationExpired={expireAuthorization}
               selected={repository}
               importing={importingRepository}
               creating={creatingRepository}
@@ -620,9 +663,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onSignOut }: 
           <div className="storage-alert" role="alert">
             <AlertCircle size={17} />
             <span>{githubRepositories.error}</span>
-            <button onClick={githubRepositories.authorizationFailed ? reconnectWorkspace : githubRepositories.retry}>
-              {githubRepositories.authorizationFailed ? "Reconnect GitHub" : "Retry"}
-            </button>
+            {!githubRepositories.authorizationFailed && <button onClick={githubRepositories.retry}>Retry</button>}
           </div>
         )}
 

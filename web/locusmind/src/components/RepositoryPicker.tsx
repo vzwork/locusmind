@@ -10,6 +10,7 @@ type Props = {
   authorizationFailed: boolean;
   onRetry: () => void;
   onReconnect: () => void;
+  onAuthorizationExpired: (message: string) => void;
   selected: SelectedRepository | null;
   importing: boolean;
   creating: boolean;
@@ -17,10 +18,9 @@ type Props = {
   onSelect: (repository: SelectedRepository) => Promise<void>;
 };
 
-export function RepositoryPicker({ token, repositories, pending, loadError, authorizationFailed, onRetry, onReconnect, selected, importing, creating, onCreatingChange, onSelect }: Props) {
+export function RepositoryPicker({ token, repositories, pending, loadError, authorizationFailed, onRetry, onReconnect, onAuthorizationExpired, selected, importing, creating, onCreatingChange, onSelect }: Props) {
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
-  const [importAuthorizationFailed, setImportAuthorizationFailed] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState("");
   const [isPrivate, setIsPrivate] = useState(true);
@@ -32,12 +32,14 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
 
   async function select(repository: GithubRepository) {
     setError("");
-    setImportAuthorizationFailed(false);
     try {
       await onSelect(repository);
     } catch (reason) {
+      if (reason instanceof GithubAuthorizationError) {
+        onAuthorizationExpired(reason.message);
+        return;
+      }
       setError(reason instanceof Error ? reason.message : "Could not import the repository.");
-      setImportAuthorizationFailed(reason instanceof GithubAuthorizationError);
     }
   }
 
@@ -46,7 +48,6 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
     if (!token || creating || !name.trim()) return;
     setError("");
     setCreated("");
-    setImportAuthorizationFailed(false);
     onCreatingChange(true);
     try {
       const repository = await createGithubRepository(token, name.trim(), isPrivate, new AbortController().signal);
@@ -56,10 +57,13 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
       setShowCreate(false);
       onRetry();
     } catch (reason) {
+      if (reason instanceof GithubAuthorizationError) {
+        onAuthorizationExpired(reason.message);
+        return;
+      }
       setError(reason instanceof TypeError
         ? "Could not reach GitHub. The repository may have been created; check GitHub before retrying."
         : reason instanceof Error ? reason.message : "Could not create the repository. Check GitHub before retrying.");
-      setImportAuthorizationFailed(reason instanceof GithubAuthorizationError);
     } finally {
       onCreatingChange(false);
     }
@@ -76,9 +80,7 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
               Loading repositories from GitHub…
             </p>
           ) : token ? (
-            <button className="github-sign-in" onClick={authorizationFailed ? onReconnect : onRetry} autoFocus>
-              {authorizationFailed ? "Reconnect GitHub" : "Try again"}
-            </button>
+            !authorizationFailed && <button className="github-sign-in" onClick={onRetry} autoFocus>Try again</button>
           ) : (
             <>
               <p className="repository-permission" role="status">
@@ -120,7 +122,6 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
         </>
       )}
       {(error || loadError) && <p className="auth-error" role="alert">{error || loadError}</p>}
-      {importAuthorizationFailed && <button className="github-sign-in" onClick={onReconnect}>Reconnect GitHub</button>}
       {created && <p className="repository-created" role="status">{created}</p>}
       {token && !authorizationFailed && (
         showCreate ? (

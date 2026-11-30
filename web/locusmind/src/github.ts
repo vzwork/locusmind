@@ -69,7 +69,7 @@ export async function listGithubRepositories(
     );
     if (!response.ok) {
       if (response.status === 401) {
-        throw new GithubAuthorizationError("GitHub authorization expired. Reconnect GitHub to continue.");
+        throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
       }
       throw new Error(`Could not load repositories from GitHub (HTTP ${response.status}).`);
     }
@@ -97,7 +97,7 @@ export async function createGithubRepository(
     signal,
   });
   if (!response.ok) {
-    if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Reconnect GitHub to continue.");
+    if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
     if (response.status >= 500) throw new Error(`GitHub returned HTTP ${response.status}. The repository may have been created; check GitHub before retrying.`);
     throw new Error(`Could not create the GitHub repository (HTTP ${response.status}). Check the name and your GitHub permissions.`);
   }
@@ -142,7 +142,7 @@ export async function importGithubRepository(
       signal,
     });
     if (!response.ok) {
-      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Reconnect GitHub to continue.");
+      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
       if (response.status === 409 && path.startsWith("/git/ref/heads/")) {
         const error = z.object({ message: z.string() }).safeParse(await response.json());
         if (error.success && error.data.message === "Git Repository is empty.") {
@@ -227,7 +227,7 @@ export async function syncGithubWorkspace(
       signal,
     });
     if (!response.ok) {
-      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Reconnect GitHub to continue.");
+      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
       if (response.status === 409 && method === "GET" && path.startsWith("/git/ref/heads/")) {
         const error = z.object({ message: z.string() }).safeParse(await response.json());
         if (error.success && error.data.message === "Git Repository is empty.") throw new EmptyGithubRepositoryError();
@@ -277,6 +277,9 @@ export async function syncGithubWorkspace(
       }));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not initialize the GitHub repository.";
+      if (error instanceof GithubAuthorizationError) {
+        throw new GithubAuthorizationError(`${message} Check GitHub before retrying; the initial file may have been committed.`);
+      }
       throw new Error(`${message} Check GitHub before retrying; the initial file may have been committed.`);
     }
     if (initial.commit.parents.length) {
@@ -292,6 +295,9 @@ export async function syncGithubWorkspace(
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not sync the remaining files.";
+      if (error instanceof GithubAuthorizationError) {
+        throw new GithubAuthorizationError(`The first file was committed, but the remaining sync did not finish. ${message} Reselect the repository and review changes before retrying.`);
+      }
       throw new Error(`The first file was committed, but the remaining sync did not finish. ${message} Reselect the repository and review changes before retrying.`);
     }
   }
@@ -355,6 +361,9 @@ export async function syncGithubWorkspace(
     await request(`/git/refs/heads/${encodeURIComponent(base.branch)}`, "PATCH", { sha: commit.sha, force: false });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not update the GitHub branch.";
+    if (error instanceof GithubAuthorizationError) {
+      throw new GithubAuthorizationError(`${message} Check GitHub before retrying; the update may have completed.`);
+    }
     throw new Error(`${message} Check GitHub before retrying; the update may have completed.`);
   }
   return commit.sha;
