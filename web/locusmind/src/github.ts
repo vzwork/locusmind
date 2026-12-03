@@ -1,7 +1,8 @@
 import { z } from "zod";
-import type { GithubBase, WorkspaceFile } from "./workspace";
+import { getWorkspaceFileType, type GithubBase, type WorkspaceFile } from "./workspace.ts";
+import { githubFetch } from "./services/githubClient.ts";
 
-const repositorySchema = z.object({
+export const githubRepositorySchema = z.object({
   id: z.number().int().positive(),
   full_name: z.string().min(1),
   private: z.boolean(),
@@ -9,33 +10,46 @@ const repositorySchema = z.object({
   permissions: z.object({ push: z.boolean() }),
 });
 
-export type GithubRepository = z.infer<typeof repositorySchema>;
+export type GithubRepository = z.infer<typeof githubRepositorySchema>;
 
 export class GithubAuthorizationError extends Error {}
 
-const selectedRepositorySchema = repositorySchema.pick({
+const textFileExtensions = new Set([
+  ".md", ".markdown", ".txt", ".json", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+  ".py", ".html", ".htm", ".css", ".scss", ".sass", ".less", ".yaml", ".yml", ".toml",
+  ".xml", ".ini", ".conf", ".properties", ".sh", ".bash", ".zsh", ".bat", ".ps1", ".go",
+  ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".rb", ".sql",
+  ".vue", ".svelte", ".excalidraw", ".json5", ".dockerignore", ".gitattributes",
+  ".gitignore", ".editorconfig", ".npmrc", ".nvmrc", ".prettierrc",
+]);
+const textFileNames = new Set(["makefile", "dockerfile", "gemfile", "rakefile", "procfile", "justfile"]);
+
+function githubFailure(response: Response, action: string): Error {
+  if (response.status === 401) {
+    return new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
+  }
+  const retryAfter = response.headers.get("retry-after");
+  if (response.status === 429 || retryAfter !== null ||
+      (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")) {
+    const reset = Number(response.headers.get("x-ratelimit-reset"));
+    const retrySeconds = Number(retryAfter);
+    const retryMessage = retryAfter !== null && Number.isFinite(retrySeconds)
+      ? ` Try again in ${retrySeconds} seconds.`
+      : Number.isFinite(reset) && reset > 0
+        ? ` Try again after ${new Date(reset * 1000).toLocaleTimeString()}.`
+        : " Try again later.";
+    return new Error(`GitHub rate limit reached. ${action} could not continue.${retryMessage}`);
+  }
+  if (response.status === 403) return new Error(`GitHub denied permission to ${action}. Check that your account has repository write access.`);
+  return new Error(`${action} failed (GitHub HTTP ${response.status}).`);
+}
+
+const selectedRepositorySchema = githubRepositorySchema.pick({
   id: true,
   full_name: true,
   private: true,
 });
 export type SelectedRepository = z.infer<typeof selectedRepositorySchema>;
-
-function tokenStorageKey(userId: string): string {
-  return `locusmind.github-token.v1.${encodeURIComponent(userId)}`;
-}
-
-export function loadGithubToken(userId: string): string | null {
-  const token = localStorage.getItem(tokenStorageKey(userId));
-  return token === null ? null : z.string().min(1).parse(token);
-}
-
-export function saveGithubToken(userId: string, token: string): void {
-  localStorage.setItem(tokenStorageKey(userId), z.string().min(1).parse(token));
-}
-
-export function removeGithubToken(userId: string): void {
-  localStorage.removeItem(tokenStorageKey(userId));
-}
 
 function storageKey(userId: string): string {
   return `locusmind.github-repository.v1.${encodeURIComponent(userId)}`;
@@ -50,54 +64,24 @@ export function saveSelectedRepository(userId: string, repository: SelectedRepos
   localStorage.setItem(storageKey(userId), JSON.stringify(selectedRepositorySchema.parse(repository)));
 }
 
-export async function listGithubRepositories(
-  token: string,
-  signal: AbortSignal,
-): Promise<GithubRepository[]> {
-  const repositories: GithubRepository[] = [];
-  for (let page = 1; ; page += 1) {
-    const response = await fetch(
-      `https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=${page}`,
-      {
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${token}`,
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        signal,
-      },
-    );
-    if (!response.ok) {
-      if (response.status === 401) {
-        throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
-      }
-      throw new Error(`Could not load repositories from GitHub (HTTP ${response.status}).`);
-    }
-    const result = z.array(repositorySchema).parse(await response.json());
-    repositories.push(...result);
-    if (result.length < 100) return repositories;
-  }
-}
-
 export async function createGithubRepository(
   token: string,
   name: string,
   isPrivate: boolean,
   signal: AbortSignal,
 ): Promise<SelectedRepository> {
-  const response = await fetch("https://api.github.com/user/repos", {
+  const response = await githubFetch(token, "/user/repos", {
     method: "POST",
     headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ name, private: isPrivate, auto_init: false }),
     signal,
   });
   if (!response.ok) {
-    if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
+    if (response.status === 401 || response.status === 403 || response.status === 429) {
+      throw githubFailure(response, "create the repository");
+    }
     if (response.status >= 500) throw new Error(`GitHub returned HTTP ${response.status}. The repository may have been created; check GitHub before retrying.`);
     throw new Error(`Could not create the GitHub repository (HTTP ${response.status}). Check the name and your GitHub permissions.`);
   }
@@ -118,81 +102,119 @@ const treeEntrySchema = z.object({
   type: z.string(),
   mode: z.string(),
   sha: z.string().min(1),
+  size: z.number().optional(),
 });
 
 class EmptyGithubRepositoryError extends Error {}
+
+export type GithubTreeSnapshot = {
+  branch: string;
+  commit: string | null;
+  entries: z.infer<typeof treeEntrySchema>[];
+};
+
+async function getRepositoryJson(
+  token: string,
+  base: string,
+  signal: AbortSignal,
+  path: string,
+): Promise<unknown> {
+  const response = await githubFetch(token, `${base}${path}`, { signal });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403 || response.status === 429) {
+      throw githubFailure(response, "read the repository");
+    }
+    if (response.status === 409 && path.startsWith("/git/ref/heads/")) {
+      const error = z.object({ message: z.string() }).safeParse(await response.json());
+      if (error.success && error.data.message === "Git Repository is empty.") {
+        throw new EmptyGithubRepositoryError();
+      }
+    }
+    throw new Error(`Could not import the GitHub repository (HTTP ${response.status}).`);
+  }
+  return response.json();
+}
+
+function repositoryApiBase(repository: SelectedRepository): string {
+  const parts = repository.full_name.split("/");
+  if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
+  return `/repos/${parts.map(encodeURIComponent).join("/")}`;
+}
+
+export async function loadGithubTree(
+  repository: SelectedRepository,
+  token: string,
+  signal: AbortSignal,
+  requestedBranch?: string,
+): Promise<GithubTreeSnapshot> {
+  const base = repositoryApiBase(repository);
+  const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(
+    await getRepositoryJson(token, base, signal, ""),
+  );
+  if (metadata.id !== repository.id) throw new Error("The selected repository no longer matches GitHub.");
+  const branch = requestedBranch ?? metadata.default_branch;
+  let ref: { object: { sha: string } };
+  try {
+    ref = z.object({ object: z.object({ sha: z.string().min(1) }) }).parse(
+      await getRepositoryJson(token, base, signal, `/git/ref/heads/${encodeURIComponent(branch)}`),
+    );
+  } catch (error) {
+    if (error instanceof EmptyGithubRepositoryError) return { branch, commit: null, entries: [] };
+    throw error;
+  }
+  const commit = ref.object.sha;
+  const commitData = z.object({ tree: z.object({ sha: z.string().min(1) }) }).parse(
+    await getRepositoryJson(token, base, signal, `/git/commits/${encodeURIComponent(commit)}`),
+  );
+  const tree = z.object({ truncated: z.boolean(), tree: z.array(treeEntrySchema) }).parse(
+    await getRepositoryJson(token, base, signal, `/git/trees/${encodeURIComponent(commitData.tree.sha)}?recursive=1`),
+  );
+  if (tree.truncated) throw new Error("The GitHub repository tree is too large to import completely.");
+  return { branch, commit, entries: tree.tree };
+}
 
 export async function importGithubRepository(
   repository: SelectedRepository,
   token: string,
   signal: AbortSignal,
+  requestedBranch?: string,
+  cachedTree?: GithubTreeSnapshot,
 ): Promise<{ branch: string; commit: string | null; files: WorkspaceFile[] }> {
-  const parts = repository.full_name.split("/");
-  if (parts.length !== 2 || parts.some((part) => !part)) {
-    throw new Error("Invalid GitHub repository name.");
+  const tree = cachedTree ?? await loadGithubTree(repository, token, signal, requestedBranch);
+  if (requestedBranch && tree.branch !== requestedBranch) {
+    throw new Error("The cached GitHub tree does not match the selected branch.");
   }
-  const base = `https://api.github.com/repos/${parts.map(encodeURIComponent).join("/")}`;
-  async function get(path: string): Promise<unknown> {
-    const response = await fetch(`${base}${path}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-      signal,
-    });
-    if (!response.ok) {
-      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
-      if (response.status === 409 && path.startsWith("/git/ref/heads/")) {
-        const error = z.object({ message: z.string() }).safeParse(await response.json());
-        if (error.success && error.data.message === "Git Repository is empty.") {
-          throw new EmptyGithubRepositoryError();
-        }
-      }
-      throw new Error(`Could not import the GitHub repository (HTTP ${response.status}).`);
-    }
-    return response.json();
-  }
-  const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(await get(""));
-  if (metadata.id !== repository.id) throw new Error("The selected repository no longer matches GitHub.");
-  const branch = metadata.default_branch;
-  let ref: { object: { sha: string } };
-  try {
-    ref = z.object({ object: z.object({ sha: z.string().min(1) }) }).parse(
-      await get(`/git/ref/heads/${encodeURIComponent(branch)}`),
-    );
-  } catch (error) {
-    if (error instanceof EmptyGithubRepositoryError) return { branch, commit: null, files: [] };
-    throw error;
-  }
-  const commit = ref.object.sha;
-  const commitData = z.object({ tree: z.object({ sha: z.string().min(1) }) }).parse(await get(`/git/commits/${encodeURIComponent(commit)}`));
-  const tree = z.object({ truncated: z.boolean(), tree: z.array(treeEntrySchema) }).parse(
-    await get(`/git/trees/${encodeURIComponent(commitData.tree.sha)}?recursive=1`),
-  );
-  if (tree.truncated) throw new Error("The GitHub repository tree is too large to import completely.");
+  if (!tree.commit) return { branch: tree.branch, commit: null, files: [] };
+  const base = repositoryApiBase(repository);
 
   const files: WorkspaceFile[] = [];
-  for (const entry of tree.tree) {
+  for (const entry of tree.entries) {
     const path = entry.path;
-    const lower = path.toLowerCase();
+    const extension = path.slice(path.lastIndexOf(".")).toLowerCase();
     if (entry.type !== "blob" || !["100644", "100755"].includes(entry.mode) ||
-        (!lower.endsWith(".md") && !lower.endsWith(".excalidraw"))) continue;
+        (!textFileExtensions.has(extension) && !textFileNames.has(path.split("/").at(-1)?.toLowerCase() ?? "")) ||
+        (entry.size !== undefined && entry.size > 2_000_000)) continue;
     const blob = z.object({ encoding: z.literal("base64"), content: z.string() }).parse(
-      await get(`/git/blobs/${encodeURIComponent(entry.sha)}`),
+      await getRepositoryJson(token, base, signal, `/git/blobs/${encodeURIComponent(entry.sha)}`),
     );
     const binary = atob(blob.content.replace(/\s/g, ""));
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    let content: string;
+    try {
+      content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      continue;
+    }
     files.push({
       id: crypto.randomUUID(),
       path,
-      type: lower.endsWith(".md") ? "markdown" : "excalidraw",
+      type: getWorkspaceFileType(path),
       content,
       updatedAt: new Date().toISOString(),
     });
   }
-  return { branch, commit, files };
+  return { branch: tree.branch, commit: tree.commit, files };
 }
 
 export function getGithubSyncChanges(base: GithubBase, files: WorkspaceFile[]) {
@@ -205,29 +227,81 @@ export function getGithubSyncChanges(base: GithubBase, files: WorkspaceFile[]) {
   };
 }
 
+export async function listGithubBranches(
+  repository: SelectedRepository,
+  token: string,
+  signal: AbortSignal,
+): Promise<{ branches: string[]; defaultBranch: string }> {
+  const parts = repository.full_name.split("/");
+  if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
+  const base = `/repos/${parts.map(encodeURIComponent).join("/")}`;
+  const metadataResponse = await githubFetch(token, base, { signal });
+  if (!metadataResponse.ok) throw githubFailure(metadataResponse, "load branches");
+  const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(await metadataResponse.json());
+  if (metadata.id !== repository.id) throw new Error("The selected repository no longer matches GitHub.");
+  const branches: string[] = [];
+  for (let page = 1; ; page += 1) {
+    const response = await githubFetch(token, `${base}/branches?per_page=100&page=${page}`, { signal });
+    if (!response.ok) throw githubFailure(response, "load branches");
+    const parsed = z.array(z.object({ name: z.string().min(1) })).safeParse(await response.json());
+    if (!parsed.success) throw new Error("GitHub returned an invalid branch list.");
+    branches.push(...parsed.data.map(({ name }) => name));
+    if (parsed.data.length < 100) return { branches, defaultBranch: metadata.default_branch };
+  }
+}
+
+export async function createGithubBranch(
+  repository: SelectedRepository,
+  branch: string,
+  fromCommit: string,
+  token: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const name = branch.trim();
+  const segments = name.split("/");
+  if (!name || segments.some((segment) => !segment) || name.startsWith("/") || name.endsWith("/") ||
+      name.includes("..") || name.includes("@{") ||
+      name.endsWith(".") || name === "@" || /[\u0000-\u0020\u007f~^:?*\\[\]]/.test(name) ||
+      segments.some((segment) => segment.startsWith(".") || segment.endsWith(".lock"))) {
+    throw new Error("Enter a valid Git branch name.");
+  }
+  const parts = repository.full_name.split("/");
+  if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
+  const response = await githubFetch(token, `/repos/${parts.map(encodeURIComponent).join("/")}/git/refs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ref: `refs/heads/${name}`, sha: fromCommit }),
+    signal,
+  });
+  if (!response.ok) {
+    if (response.status === 422) throw new Error("Could not create the branch. It may already exist or the name may be invalid.");
+    throw githubFailure(response, "create the branch");
+  }
+}
+
 export async function syncGithubWorkspace(
   base: GithubBase,
   files: WorkspaceFile[],
   token: string,
   signal: AbortSignal,
+  message = "Sync workspace from locusmind",
 ): Promise<string> {
   const parts = base.repository.full_name.split("/");
   if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
-  const url = `https://api.github.com/repos/${parts.map(encodeURIComponent).join("/")}`;
+  const url = `/repos/${parts.map(encodeURIComponent).join("/")}`;
   async function request(path: string, method = "GET", body?: unknown): Promise<unknown> {
-    const response = await fetch(`${url}${path}`, {
+    const response = await githubFetch(token, `${url}${path}`, {
       method,
       headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": "2022-11-28",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal,
     });
     if (!response.ok) {
-      if (response.status === 401) throw new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
+      if (response.status === 401 || response.status === 403 || response.status === 429) {
+        throw githubFailure(response, "sync the repository");
+      }
       if (response.status === 409 && method === "GET" && path.startsWith("/git/ref/heads/")) {
         const error = z.object({ message: z.string() }).safeParse(await response.json());
         if (error.success && error.data.message === "Git Repository is empty.") throw new EmptyGithubRepositoryError();
@@ -235,18 +309,22 @@ export async function syncGithubWorkspace(
       if (path.startsWith("/git/refs/heads/") && (response.status === 409 || response.status === 422)) {
         throw new Error("Could not update the GitHub branch. It may have changed or be protected; reselect the repository and review its branch rules.");
       }
+      if (path === "/git/refs" && response.status === 422) {
+        throw new Error("The branch was created by another update while syncing. Refresh the repository and review its contents.");
+      }
       throw new Error(`Could not sync with GitHub (HTTP ${response.status}).`);
     }
     return response.json();
   }
-
   const changes = getGithubSyncChanges(base, files);
   if (!changes.added.length && !changes.modified.length && !changes.deleted.length) {
     throw new Error("There are no workspace changes to sync.");
   }
+  const commitMessage = message.trim();
+  if (!commitMessage) throw new Error("Enter a commit message before syncing.");
   const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(await request(""));
-  if (metadata.id !== base.repository.id || metadata.default_branch !== base.branch) {
-    throw new Error("The selected repository or its default branch changed. Reselect the repository before syncing.");
+  if (metadata.id !== base.repository.id) {
+    throw new Error("The selected repository changed. Reselect the repository before syncing.");
   }
   const refPath = `/git/ref/heads/${encodeURIComponent(base.branch)}`;
   let head: string | null;
@@ -260,46 +338,37 @@ export async function syncGithubWorkspace(
     throw new Error("The GitHub branch changed since import. Reselect the repository and review changes before syncing.");
   }
   if (!base.commit) {
-    if (base.files.length || !files.length) throw new Error("The empty repository baseline is invalid. Reselect the repository before syncing.");
-    const first = files[0];
-    const bytes = new TextEncoder().encode(first.content);
-    let binary = "";
-    for (let offset = 0; offset < bytes.length; offset += 8192) {
-      binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    if (base.files.length || changes.added.length !== files.length || !files.length ||
+        changes.modified.length || changes.deleted.length) {
+      throw new Error("The empty repository baseline is invalid. Reselect the repository before syncing.");
     }
-    let initial: { commit: { sha: string; parents: { sha: string }[] } };
+    const newTree = z.object({ sha: z.string().min(1) }).parse(
+      await request("/git/trees", "POST", {
+        tree: changes.added.map((file) => ({
+          path: file.path,
+          mode: "100644",
+          type: "blob",
+          content: file.content,
+        })),
+      }),
+    );
+    const commit = z.object({ sha: z.string().min(1) }).parse(
+      await request("/git/commits", "POST", {
+        message: commitMessage,
+        tree: newTree.sha,
+        parents: [],
+      }),
+    );
     try {
-      initial = z.object({
-        commit: z.object({ sha: z.string().min(1), parents: z.array(z.object({ sha: z.string() })) }),
-      }).parse(await request(`/contents/${first.path.split("/").map(encodeURIComponent).join("/")}`, "PUT", {
-        message: "Initialize workspace from locusmind",
-        content: btoa(binary),
-      }));
+      await request("/git/refs", "POST", { ref: `refs/heads/${base.branch}`, sha: commit.sha });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not initialize the GitHub repository.";
+      const message = error instanceof Error ? error.message : "Could not initialize the GitHub branch.";
       if (error instanceof GithubAuthorizationError) {
-        throw new GithubAuthorizationError(`${message} Check GitHub before retrying; the initial file may have been committed.`);
+        throw new GithubAuthorizationError(`The commit was created, but the branch was not initialized. ${message} Refresh the repository before retrying.`);
       }
-      throw new Error(`${message} Check GitHub before retrying; the initial file may have been committed.`);
+      throw new Error(`The commit was created, but the branch was not initialized. ${message} Refresh the repository before retrying.`);
     }
-    if (initial.commit.parents.length) {
-      throw new Error("The repository changed during initialization and the first file was committed. Reselect the repository and review the remaining changes.");
-    }
-    if (files.length === 1) return initial.commit.sha;
-    try {
-      return await syncGithubWorkspace(
-        { ...base, commit: initial.commit.sha, files: [first] },
-        files,
-        token,
-        signal,
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not sync the remaining files.";
-      if (error instanceof GithubAuthorizationError) {
-        throw new GithubAuthorizationError(`The first file was committed, but the remaining sync did not finish. ${message} Reselect the repository and review changes before retrying.`);
-      }
-      throw new Error(`The first file was committed, but the remaining sync did not finish. ${message} Reselect the repository and review changes before retrying.`);
-    }
+    return commit.sha;
   }
   const commitData = z.object({ tree: z.object({ sha: z.string().min(1) }) }).parse(
     await request(`/git/commits/${encodeURIComponent(base.commit)}`),
@@ -348,7 +417,7 @@ export async function syncGithubWorkspace(
   );
   const commit = z.object({ sha: z.string().min(1) }).parse(
     await request("/git/commits", "POST", {
-      message: "Sync workspace from locusmind",
+      message: commitMessage,
       tree: newTree.sha,
       parents: [base.commit],
     }),

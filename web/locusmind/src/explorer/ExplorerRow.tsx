@@ -1,5 +1,5 @@
 import type { HTMLAttributes } from "react";
-import { ChevronDown, ChevronRight, FileImage, FileText, Folder, FolderOpen } from "lucide-react";
+import { ChevronDown, ChevronRight, FileCode2, FileImage, FileText, Folder, FolderOpen } from "lucide-react";
 import { RenameInput } from "./RenameInput";
 import type { ExplorerRowData } from "./types";
 
@@ -87,8 +87,10 @@ export function ExplorerRow({
         row.expanded ? <FolderOpen size={15} className="explorer-icon" /> : <Folder size={15} className="explorer-icon" />
       ) : row.file.type === "markdown" ? (
         <FileText size={15} className="explorer-icon" />
-      ) : (
+      ) : row.file.type === "excalidraw" ? (
         <FileImage size={15} className="explorer-icon" />
+      ) : (
+        <FileCode2 size={15} className="explorer-icon" />
       )}
       {renaming ? (
         <RenameInput

@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import {
-  listGithubRepositories,
   createGithubRepository,
+  createGithubBranch,
   GithubAuthorizationError,
   importGithubRepository,
-  loadGithubToken,
+  listGithubBranches,
+  loadGithubTree,
   loadSelectedRepository,
-  removeGithubToken,
-  saveGithubToken,
   saveSelectedRepository,
   syncGithubWorkspace,
 } from "../src/github.ts";
+import { store } from "../src/app/store.ts";
+import { clearGithubToken, setGithubToken } from "../src/app/authSlice.ts";
+import { githubApi } from "../src/services/githubApi.ts";
+import { githubFetch } from "../src/services/githubClient.ts";
+import { removeLegacyGithubTokens } from "../src/legacyGithubTokens.ts";
 import { getGithubChanges, mergeGithubFiles, saveSnapshot, workspaceSchema } from "../src/workspace.ts";
 
 const originalFetch = globalThis.fetch;
@@ -21,6 +25,8 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
   else delete globalThis.localStorage;
+  store.dispatch(clearGithubToken());
+  store.dispatch(githubApi.util.resetApiState());
 });
 
 function repository(id) {
@@ -33,28 +39,144 @@ function repository(id) {
   };
 }
 
-test("lists all repository pages using the GitHub token", async () => {
+test("removes old stored GitHub tokens without deleting workspace data", () => {
+  const values = new Map([
+    ["locusmind.github-token.v1.first", "old-token"],
+    ["locusmind.github-repository.v1.first", "repository"],
+    ["locusmind.github-token.v1.second", "other-token"],
+  ]);
+  const storage = {
+    get length() { return values.size; },
+    key(index) { return [...values.keys()][index] ?? null; },
+    removeItem(key) { values.delete(key); },
+  };
+  removeLegacyGithubTokens(storage);
+  assert.deepEqual([...values], [["locusmind.github-repository.v1.first", "repository"]]);
+});
+
+test("GitHub client never sends its token to another origin", () => {
+  for (const path of ["https://example.com/", "//example.com/", "/\\example.com/"]) {
+    assert.throws(() => githubFetch("test-token", path), /Invalid GitHub API path/);
+  }
+});
+
+test("Firebase GitHub sign-in and reconnect request repo scope and require the same account", async () => {
+  const { createServer } = await import("vite");
+  const user = { uid: "user-1" };
+  globalThis.githubAuthTest = {
+    auth: { currentUser: user },
+    result: { user, accessToken: "test-token" },
+    scopes: [],
+  };
+  const server = await createServer({
+    configFile: false,
+    define: {
+      "import.meta.env.VITE_FIREBASE_API_KEY": '"test-key"',
+      "import.meta.env.VITE_FIREBASE_AUTH_DOMAIN": '"example.test"',
+      "import.meta.env.VITE_FIREBASE_PROJECT_ID": '"test-project"',
+      "import.meta.env.VITE_FIREBASE_APP_ID": '"test-app"',
+    },
+    server: { middlewareMode: true },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true },
+    ssr: { noExternal: ["firebase"] },
+    plugins: [{
+      name: "mock-firebase-auth",
+      enforce: "pre",
+      resolveId(id) {
+        if (id === "firebase/app" || id === "firebase/auth") return `\0mock:${id}`;
+      },
+      load(id) {
+        if (id === "\0mock:firebase/app") return `
+          export const getApps = () => [];
+          export const initializeApp = () => ({});
+          export const getApp = () => ({});
+        `;
+        if (id === "\0mock:firebase/auth") return `
+          export class GithubAuthProvider {
+            addScope(scope) { globalThis.githubAuthTest.scopes.push(scope); }
+            static credentialFromResult(result) {
+              return result.accessToken ? { accessToken: result.accessToken } : null;
+            }
+          }
+          export const getAuth = () => globalThis.githubAuthTest.auth;
+          export const signInWithPopup = async () => globalThis.githubAuthTest.result;
+          export const reauthenticateWithPopup = async () => globalThis.githubAuthTest.result;
+          export const signOut = async () => {};
+        `;
+      },
+    }],
+  });
+  try {
+    const firebase = await server.ssrLoadModule("/src/firebase.ts");
+    assert.deepEqual(await firebase.signInWithGithub(), { userId: "user-1", token: "test-token" });
+    assert.deepEqual(await firebase.reconnectGithub(user), { userId: "user-1", token: "test-token" });
+    assert.deepEqual(globalThis.githubAuthTest.scopes, ["repo", "repo"]);
+    globalThis.githubAuthTest.result = { user, accessToken: null };
+    await assert.rejects(firebase.signInWithGithub(), /did not provide an access token/);
+    globalThis.githubAuthTest.result = { user: { uid: "other" }, accessToken: "test-token" };
+    await assert.rejects(firebase.reconnectGithub(user), /signed-in account/);
+    globalThis.githubAuthTest.auth.currentUser = { uid: "other" };
+    await assert.rejects(firebase.reconnectGithub(user), /account changed/);
+  } finally {
+    await server.close();
+    delete globalThis.githubAuthTest;
+  }
+});
+
+test("RTK Query lists all repository pages using the in-memory GitHub token", async () => {
   const requests = [];
-  globalThis.fetch = async (url, options) => {
-    requests.push({ url, options });
+  globalThis.fetch = async (request) => {
+    requests.push(request);
     const data = requests.length === 1
       ? Array.from({ length: 100 }, (_, index) => repository(index + 1))
       : [repository(101)];
     return new Response(JSON.stringify(data));
   };
-  const signal = new AbortController().signal;
-  const result = await listGithubRepositories("test-token", signal);
+  store.dispatch(setGithubToken("test-token"));
+  const result = await store.dispatch(githubApi.endpoints.getGithubRepositories.initiate()).unwrap();
   assert.equal(result.length, 101);
   assert.match(requests[1].url, /page=2/);
-  assert.equal(requests[0].options.headers.Authorization, "Bearer test-token");
-  assert.equal(requests[0].options.signal, signal);
+  assert.equal(requests[0].headers.get("Authorization"), "Bearer test-token");
 });
 
-test("surfaces API errors and invalid responses", async () => {
+test("RTK Query surfaces authorization and invalid-response errors", async () => {
   globalThis.fetch = async () => new Response(null, { status: 401 });
-  await assert.rejects(listGithubRepositories("expired", new AbortController().signal), GithubAuthorizationError);
+  store.dispatch(setGithubToken("expired"));
+  await assert.rejects(
+    store.dispatch(githubApi.endpoints.getGithubRepositories.initiate()).unwrap(),
+    (error) => error.status === 401,
+  );
+  store.dispatch(githubApi.util.resetApiState());
   globalThis.fetch = async () => new Response(JSON.stringify([{ id: 1 }]));
-  await assert.rejects(listGithubRepositories("token", new AbortController().signal));
+  await assert.rejects(
+    store.dispatch(githubApi.endpoints.getGithubRepositories.initiate()).unwrap(),
+    (error) => error.status === "CUSTOM_ERROR",
+  );
+});
+
+test("RTK Query caches branch tree metadata without placing file contents in Redux", async () => {
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    const data = url.endsWith("/repos/owner/repo-1") ? { id: 1, default_branch: "main" }
+      : url.endsWith("/git/ref/heads/feature%2Fphase1") ? { object: { sha: "commit1" } }
+      : url.endsWith("/git/commits/commit1") ? { tree: { sha: "tree1" } }
+      : url.endsWith("/git/trees/tree1?recursive=1") ? { truncated: false, tree: [
+        { path: "src/app.ts", type: "blob", mode: "100644", sha: "blob1", size: 12 },
+      ] }
+      : null;
+    assert.ok(data, `Unexpected request ${url}`);
+    return new Response(JSON.stringify(data));
+  };
+  store.dispatch(setGithubToken("test-token"));
+  const arg = { repository: repository(1), branch: "feature/phase1" };
+  const first = await store.dispatch(githubApi.endpoints.getGithubRepositoryTree.initiate(arg)).unwrap();
+  const second = await store.dispatch(githubApi.endpoints.getGithubRepositoryTree.initiate(arg, { subscribe: false })).unwrap();
+  assert.deepEqual(first, second);
+  assert.equal(first.entries[0].path, "src/app.ts");
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every((url) => !url.includes("/git/blobs/")));
 });
 
 test("creates an empty repository with the requested visibility", async () => {
@@ -69,9 +191,66 @@ test("creates an empty repository with the requested visibility", async () => {
   });
   assert.equal(request.url, "https://api.github.com/user/repos");
   assert.equal(request.options.method, "POST");
-  assert.equal(request.options.headers.Authorization, "Bearer token");
+  assert.equal(request.options.headers.get("Authorization"), "Bearer token");
   assert.deepEqual(JSON.parse(request.options.body), { name: "repo-1", private: true, auto_init: false });
   assert.equal(request.options.signal, signal);
+});
+
+test("lists repository branches and identifies the default branch", async () => {
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    if (url.endsWith("/repos/owner/repo-1")) {
+      return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
+    }
+    return new Response(JSON.stringify([{ name: "feature/editor" }, { name: "main" }]));
+  };
+  assert.deepEqual(await listGithubBranches(repository(1), "token", new AbortController().signal), {
+    branches: ["feature/editor", "main"],
+    defaultBranch: "main",
+  });
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /branches\?per_page=100&page=1/);
+});
+
+test("creates a branch from the selected commit and rejects invalid branch names", async () => {
+  let request;
+  globalThis.fetch = async (url, options) => {
+    request = { url, options };
+    return new Response(JSON.stringify({ ref: "refs/heads/feature/editor" }), { status: 201 });
+  };
+  await createGithubBranch(repository(1), "feature/editor", "commit1", "token", new AbortController().signal);
+  assert.equal(request.url, "https://api.github.com/repos/owner/repo-1/git/refs");
+  assert.deepEqual(JSON.parse(request.options.body), { ref: "refs/heads/feature/editor", sha: "commit1" });
+  await assert.rejects(
+    createGithubBranch(repository(1), "feature//editor", "commit1", "token", new AbortController().signal),
+    /valid Git branch name/,
+  );
+});
+
+test("reports primary and secondary GitHub rate limits distinctly from permission errors", async () => {
+  const reset = String(Math.floor(Date.now() / 1000) + 60);
+  globalThis.fetch = async () => new Response(null, {
+    status: 403,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset },
+  });
+  await assert.rejects(
+    importGithubRepository(repository(1), "token", new AbortController().signal),
+    /GitHub rate limit reached.*Try again after/i,
+  );
+  globalThis.fetch = async () => new Response(null, {
+    status: 403,
+    headers: { "retry-after": "30" },
+  });
+  await assert.rejects(
+    importGithubRepository(repository(1), "token", new AbortController().signal),
+    /GitHub rate limit reached.*30 seconds/i,
+  );
+  globalThis.fetch = async () => new Response(null, { status: 403 });
+  await assert.rejects(
+    importGithubRepository(repository(1), "token", new AbortController().signal),
+    /denied permission/i,
+  );
 });
 
 test("reports repository creation errors and uncertain responses", async () => {
@@ -105,25 +284,6 @@ test("stores selected repository per user without extra API data", () => {
   assert.equal(loadSelectedRepository("user/2"), null);
 });
 
-test("retains tokens per account and removes only the signed-out account's token", () => {
-  const values = new Map();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (key) => values.get(key) ?? null,
-      setItem: (key, value) => values.set(key, value),
-      removeItem: (key) => values.delete(key),
-    },
-  });
-  saveGithubToken("user/1", "first-token");
-  saveGithubToken("user/2", "second-token");
-  assert.equal(loadGithubToken("user/1"), "first-token");
-  removeGithubToken("user/1");
-  assert.equal(loadGithubToken("user/1"), null);
-  assert.equal(loadGithubToken("user/2"), "second-token");
-  assert.throws(() => saveGithubToken("user/1", ""));
-});
-
 test("imports supported regular files from a pinned default-branch commit", async () => {
   const requests = [];
   globalThis.fetch = async (url, options) => {
@@ -133,10 +293,12 @@ test("imports supported regular files from a pinned default-branch commit", asyn
       : url.endsWith("/git/commits/commit1") ? { tree: { sha: "tree1" } }
       : url.endsWith("/git/trees/tree1?recursive=1") ? { truncated: false, tree: [
         { path: "notes/idea.md", type: "blob", mode: "100644", sha: "blob1" },
+        { path: "notes/readme.markdown", type: "blob", mode: "100644", sha: "blob2" },
         { path: "link.md", type: "blob", mode: "120000", sha: "link" },
         { path: "image.png", type: "blob", mode: "100644", sha: "image" },
       ] }
       : url.endsWith("/git/blobs/blob1") ? { encoding: "base64", content: Buffer.from("Hello 🌍").toString("base64") }
+      : url.endsWith("/git/blobs/blob2") ? { encoding: "base64", content: Buffer.from("# docs").toString("base64") }
       : null;
     assert.ok(data, `Unexpected request ${url}`);
     return new Response(JSON.stringify(data));
@@ -146,9 +308,44 @@ test("imports supported regular files from a pinned default-branch commit", asyn
   assert.equal(result.branch, "main");
   assert.deepEqual(result.files.map(({ path, content }) => ({ path, content })), [
     { path: "notes/idea.md", content: "Hello 🌍" },
+    { path: "notes/readme.markdown", content: "# docs" },
   ]);
-  assert.equal(requests.length, 5);
-  assert.ok(requests.every(({ options }) => options.headers.Authorization === "Bearer token"));
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every(({ options }) => options.headers.get("Authorization") === "Bearer token"));
+});
+
+test("imports code from an RTK-cached non-default branch tree", async () => {
+  const tree = {
+    branch: "feature/editor",
+    commit: "commit2",
+    entries: [
+      { path: "src/app.ts", type: "blob", mode: "100644", sha: "blob2", size: 12 },
+      { path: "assets/logo.png", type: "blob", mode: "100644", sha: "image", size: 200 },
+    ],
+  };
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    if (url.endsWith("/git/blobs/blob2")) {
+      return new Response(JSON.stringify({
+        encoding: "base64",
+        content: Buffer.from("export {};", "utf8").toString("base64"),
+      }));
+    }
+    throw new Error(`Unexpected request ${url}`);
+  };
+  const result = await importGithubRepository(
+    repository(1),
+    "token",
+    new AbortController().signal,
+    "feature/editor",
+    tree,
+  );
+  assert.equal(result.branch, "feature/editor");
+  assert.deepEqual(result.files.map(({ path, type, content }) => ({ path, type, content })), [
+    { path: "src/app.ts", type: "code", content: "export {};" },
+  ]);
+  assert.equal(requests.length, 1);
 });
 
 test("rejects a truncated GitHub tree without importing partial data", async () => {
@@ -174,7 +371,8 @@ test("imports an empty repository without inventing a commit", async () => {
 });
 
 function file(path, content) {
-  return { id: crypto.randomUUID(), path, type: "markdown", content, updatedAt: new Date().toISOString() };
+  const type = path.endsWith(".md") ? "markdown" : path.endsWith(".excalidraw") ? "excalidraw" : "code";
+  return { id: crypto.randomUUID(), path, type, content, updatedAt: new Date().toISOString() };
 }
 
 test("import and sync distinguish expired authorization from other GitHub failures", async () => {
@@ -229,7 +427,27 @@ test("sync commits reviewed additions, edits and deletions without replacing unr
   const update = requests.at(-1);
   assert.equal(update.options.method, "PATCH");
   assert.deepEqual(JSON.parse(update.options.body), { sha: "commit2", force: false });
-  assert.ok(requests.every(({ options }) => options.headers.Authorization === "Bearer token"));
+  assert.ok(requests.every(({ options }) => options.headers.get("Authorization") === "Bearer token"));
+});
+
+test("sync targets the selected non-default branch", async () => {
+  const base = { repository: repository(1), branch: "feature/editor", commit: "commit1", files: [] };
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    const data = url.endsWith("/repos/owner/repo-1") ? { id: 1, default_branch: "main" }
+      : url.endsWith("/git/ref/heads/feature%2Feditor") ? { object: { sha: "commit1" } }
+      : url.endsWith("/git/refs/heads/feature%2Feditor") ? { object: { sha: "commit2" } }
+      : url.endsWith("/git/commits/commit1") ? { tree: { sha: "tree1" } }
+      : url.endsWith("/git/trees/tree1?recursive=1") ? { truncated: false, tree: [] }
+      : url.endsWith("/git/trees") ? { sha: "tree2" }
+      : url.endsWith("/git/commits") ? { sha: "commit2" }
+      : null;
+    assert.ok(data, `Unexpected request ${url}`);
+    return new Response(JSON.stringify(data));
+  };
+  assert.equal(await syncGithubWorkspace(base, [file("src/new.ts", "new")], "token", new AbortController().signal), "commit2");
+  assert.equal(requests.at(-1).url, "https://api.github.com/repos/owner/repo-1/git/refs/heads/feature%2Feditor");
 });
 
 test("sync refuses a changed branch before writing anything", async () => {
@@ -294,101 +512,82 @@ test("sync reports a rejected branch update without claiming success", async () 
   await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /protected.*check GitHub/i);
 });
 
-test("sync initializes an empty repository with a UTF-8 workspace file", async () => {
+test("sync commits all files in one Git Data commit when initializing an empty repository", async () => {
   const base = { repository: repository(1), branch: "main", commit: null, files: [] };
+  const files = [file("notes/hello.md", "Hello 🌍"), file("src/main.ts", "export const answer = 42;")];
   const requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options });
-    if (url.endsWith("/repos/owner/repo-1")) return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
-    if (url.endsWith("/git/ref/heads/main")) return new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
-    if (url.endsWith("/contents/notes/hello%20world.md")) return new Response(JSON.stringify({ commit: { sha: "initial", parents: [] } }));
-    throw new Error(`Unexpected request ${url}`);
-  };
-  assert.equal(await syncGithubWorkspace(base, [file("notes/hello world.md", "Hello 🌍")], "token", new AbortController().signal), "initial");
-  assert.equal(requests[2].options.method, "PUT");
-  assert.equal(Buffer.from(JSON.parse(requests[2].options.body).content, "base64").toString("utf8"), "Hello 🌍");
-});
-
-test("sync initializes an empty repository then commits the remaining files", async () => {
-  const base = { repository: repository(1), branch: "main", commit: null, files: [] };
-  const first = file("first.md", "one");
-  const second = file("second.md", "two");
-  const requests = [];
-  let refs = 0;
-  globalThis.fetch = async (url, options) => {
-    requests.push({ url, options });
-    if (url.endsWith("/repos/owner/repo-1")) return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
-    if (url.endsWith("/git/ref/heads/main")) {
-      if (refs++ === 0) return new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
-      return new Response(JSON.stringify({ object: { sha: "initial" } }));
-    }
-    const data = url.endsWith("/contents/first.md") ? { commit: { sha: "initial", parents: [] } }
-      : url.endsWith("/git/commits/initial") ? { tree: { sha: "tree1" } }
-      : url.endsWith("/git/trees/tree1?recursive=1") ? { truncated: false, tree: [
-        { path: "first.md", type: "blob", mode: "100644", sha: "blob1" },
-      ] }
+    const data = url.endsWith("/repos/owner/repo-1") ? { id: 1, default_branch: "main" }
+      : url.endsWith("/git/ref/heads/main") ? { message: "Git Repository is empty." }
       : url.endsWith("/git/trees") ? { sha: "tree2" }
-      : url.endsWith("/git/commits") ? { sha: "final" }
-      : url.endsWith("/git/refs/heads/main") ? { object: { sha: "final" } }
+      : url.endsWith("/git/commits") ? { sha: "commit2" }
+      : url.endsWith("/git/refs") ? { ref: "refs/heads/main" }
       : null;
     assert.ok(data, `Unexpected request ${url}`);
-    return new Response(JSON.stringify(data));
+    const status = url.endsWith("/git/refs") ? 201
+      : url.endsWith("/git/ref/heads/main") ? 409 : 200;
+    return new Response(JSON.stringify(data), { status });
   };
-  assert.equal(await syncGithubWorkspace(base, [first, second], "token", new AbortController().signal), "final");
-  const tree = JSON.parse(requests.find(({ url }) => url.endsWith("/git/trees")).options.body);
-  assert.deepEqual(tree.tree, [{ path: "second.md", mode: "100644", type: "blob", content: "two" }]);
-  assert.deepEqual(JSON.parse(requests.at(-1).options.body), { sha: "final", force: false });
+  assert.equal(
+    await syncGithubWorkspace(base, files, "token", new AbortController().signal, "Add starter files"),
+    "commit2",
+  );
+  const treeRequest = requests.find(({ url }) => url.endsWith("/git/trees"));
+  const commitRequest = requests.find(({ url }) => url.endsWith("/git/commits"));
+  assert.deepEqual(JSON.parse(treeRequest.options.body).tree.map(({ path, content }) => ({ path, content })), [
+    { path: "notes/hello.md", content: "Hello 🌍" },
+    { path: "src/main.ts", content: "export const answer = 42;" },
+  ]);
+  assert.equal(JSON.parse(commitRequest.options.body).message, "Add starter files");
+  assert.deepEqual(JSON.parse(commitRequest.options.body).parents, []);
+  assert.equal(requests.filter(({ url }) => url.endsWith("/git/commits")).length, 1);
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), {
+    ref: "refs/heads/main",
+    sha: "commit2",
+  });
 });
 
-test("sync reports a partial initialization if the remaining commit fails", async () => {
+test("sync explains when an empty-repository commit was created but the branch could not be initialized", async () => {
   const base = { repository: repository(1), branch: "main", commit: null, files: [] };
-  let metadataCalls = 0;
+  let call = 0;
   globalThis.fetch = async (url) => {
-    if (url.endsWith("/repos/owner/repo-1")) {
-      if (metadataCalls++ === 0) return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
-      return new Response(null, { status: 403 });
-    }
+    if (url.endsWith("/repos/owner/repo-1")) return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
     if (url.endsWith("/git/ref/heads/main")) return new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
-    if (url.endsWith("/contents/first.md")) return new Response(JSON.stringify({ commit: { sha: "initial", parents: [] } }));
+    if (url.endsWith("/git/trees")) return new Response(JSON.stringify({ sha: "tree" }));
+    if (url.endsWith("/git/commits")) return new Response(JSON.stringify({ sha: "commit" }));
+    if (url.endsWith("/git/refs")) {
+      call += 1;
+      return new Response(null, { status: 401 });
+    }
     throw new Error(`Unexpected request ${url}`);
   };
-  await assert.rejects(syncGithubWorkspace(base, [file("first.md", "one"), file("second.md", "two")], "token", new AbortController().signal), /first file was committed.*remaining sync.*reselect/i);
+  await assert.rejects(
+    syncGithubWorkspace(base, [file("one.md", "one")], "token", new AbortController().signal),
+    (error) => error instanceof GithubAuthorizationError && /commit was created.*branch was not initialized/i.test(error.message),
+  );
+  assert.equal(call, 1);
 });
 
-test("sync preserves authorization errors and recovery warnings at write stages", async () => {
-  const first = file("first.md", "one");
-  const second = file("second.md", "two");
-  for (const stage of ["initialize", "remaining", "update"]) {
-    const base = {
-      repository: repository(1), branch: "main",
-      commit: stage === "update" ? "commit1" : null, files: [],
-    };
-    let metadataCalls = 0;
-    globalThis.fetch = async (url) => {
-      if (url.endsWith("/repos/owner/repo-1")) {
-        if (stage === "remaining" && metadataCalls++ > 0) return new Response(null, { status: 401 });
-        return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
-      }
-      if (url.endsWith("/git/ref/heads/main")) return stage === "update"
-        ? new Response(JSON.stringify({ object: { sha: "commit1" } }))
-        : new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
-      if (url.endsWith("/contents/first.md")) return stage === "initialize"
-        ? new Response(null, { status: 401 })
-        : new Response(JSON.stringify({ commit: { sha: "initial", parents: [] } }));
-      if (url.endsWith("/git/commits/commit1")) return new Response(JSON.stringify({ tree: { sha: "tree1" } }));
-      if (url.endsWith("/git/trees/tree1?recursive=1")) return new Response(JSON.stringify({ truncated: false, tree: [] }));
-      if (url.endsWith("/git/trees")) return new Response(JSON.stringify({ sha: "tree2" }));
-      if (url.endsWith("/git/commits")) return new Response(JSON.stringify({ sha: "commit2" }));
-      if (url.endsWith("/git/refs/heads/main")) return new Response(null, { status: 401 });
-      throw new Error(`Unexpected request ${url}`);
-    };
-    await assert.rejects(syncGithubWorkspace(base, [first, second], "token", new AbortController().signal), (error) => {
-      assert.ok(error instanceof GithubAuthorizationError);
-      assert.match(error.message, /authorization expired/i);
-      assert.match(error.message, stage === "remaining" ? /first file was committed/i : /check GitHub before retrying/i);
-      return true;
-    });
-  }
+test("sync reports authorization failures without masking them during branch updates", async () => {
+  const base = { repository: repository(1), branch: "main", commit: "commit1", files: [] };
+  const responses = [
+    { id: 1, default_branch: "main" },
+    { object: { sha: "commit1" } },
+    { tree: { sha: "tree1" } },
+    { truncated: false, tree: [] },
+    { sha: "tree2" },
+    { sha: "commit2" },
+    { object: { sha: "commit1" } },
+  ];
+  let call = 0;
+  globalThis.fetch = async () => call < responses.length
+    ? new Response(JSON.stringify(responses[call++]))
+    : new Response(null, { status: 401 });
+  await assert.rejects(
+    syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal),
+    (error) => error instanceof GithubAuthorizationError && /authorization expired.*may have completed/i.test(error.message),
+  );
 });
 
 test("sync detects if an empty repository was initialized elsewhere", async () => {
@@ -404,14 +603,20 @@ test("sync detects if an empty repository was initialized elsewhere", async () =
   assert.ok(requests.every(({ options }) => options.method === "GET"));
 });
 
-test("sync reports when another commit raced with repository initialization", async () => {
+test("sync detects a race when creating an empty repository branch", async () => {
   const base = { repository: repository(1), branch: "main", commit: null, files: [] };
+  const requests = [];
   globalThis.fetch = async (url) => {
+    requests.push(url);
     if (url.endsWith("/repos/owner/repo-1")) return new Response(JSON.stringify({ id: 1, default_branch: "main" }));
     if (url.endsWith("/git/ref/heads/main")) return new Response(JSON.stringify({ message: "Git Repository is empty." }), { status: 409 });
-    return new Response(JSON.stringify({ commit: { sha: "initial", parents: [{ sha: "other" }] } }));
+    if (url.endsWith("/git/trees")) return new Response(JSON.stringify({ sha: "tree" }));
+    if (url.endsWith("/git/commits")) return new Response(JSON.stringify({ sha: "commit" }));
+    if (url.endsWith("/git/refs")) return new Response(null, { status: 422 });
+    throw new Error(`Unexpected request ${url}`);
   };
-  await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /changed during initialization.*first file was committed/i);
+  await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /branch was created by another update/i);
+  assert.equal(requests.filter((url) => url.endsWith("/git/commits")).length, 1);
 });
 
 test("merges without overwriting local files and tracks changes against GitHub across local snapshots", () => {
@@ -434,6 +639,24 @@ test("merges without overwriting local files and tracks changes against GitHub a
   assert.deepEqual(getGithubChanges(workspaceSchema.parse(JSON.parse(JSON.stringify(refreshed)))).deleted, ["notes/new.md"]);
 });
 
+test("switches clean repositories to the selected branch without retaining stale tracked files", () => {
+  const firstBranchFile = file("src/old.ts", "old branch");
+  const localFile = file("scratch.md", "local only");
+  const initial = {
+    id: crypto.randomUUID(),
+    name: "test",
+    files: [firstBranchFile, localFile],
+    folders: [],
+    snapshots: [],
+  };
+  const onMain = mergeGithubFiles(initial, repository(1), "main", "commit1", [firstBranchFile]);
+  const onFeature = mergeGithubFiles(onMain, repository(1), "feature/editor", "commit2", [
+    file("src/new.ts", "feature branch"),
+  ]);
+  assert.deepEqual(onFeature.files.map(({ path }) => path).sort(), ["scratch.md", "src/new.ts"]);
+  assert.equal(onFeature.githubBase.branch, "feature/editor");
+});
+
 test("refuses an import that conflicts with an existing folder", () => {
   const workspace = { id: crypto.randomUUID(), name: "test", files: [], folders: ["notes.md/nested"], snapshots: [] };
   assert.throws(() => mergeGithubFiles(workspace, repository(1), "main", "commit1", [file("notes.md", "remote")]), /existing folder/);
@@ -444,7 +667,7 @@ test("the explorer shows creation controls below search without a section title"
   const { createServer } = await import("vite");
   const { createElement } = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
+  const server = await createServer({ server: { middlewareMode: true }, appType: "custom", optimizeDeps: { noDiscovery: true } });
   try {
     const { ExplorerPanel } = await server.ssrLoadModule("/src/explorer/ExplorerPanel.tsx");
     const html = renderToStaticMarkup(createElement(ExplorerPanel, {
@@ -469,7 +692,7 @@ test("the open repository dropdown lists available repositories and their select
   const { createServer } = await import("vite");
   const { createElement } = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
+  const server = await createServer({ server: { middlewareMode: true }, appType: "custom", optimizeDeps: { noDiscovery: true } });
   try {
     const { Sidebar } = await server.ssrLoadModule("/src/components/Sidebar.tsx");
     const { RepositoryPicker } = await server.ssrLoadModule("/src/components/RepositoryPicker.tsx");

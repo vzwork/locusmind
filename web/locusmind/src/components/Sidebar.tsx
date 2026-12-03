@@ -39,7 +39,9 @@ export function Sidebar({
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const workspaceButtonRef = useRef<HTMLButtonElement>(null);
   const resizeStart = useRef<{ x: number; width: number } | null>(null);
-  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === "undefined" ? 1024 : window.innerWidth,
+  );
   const minWidth = 180;
   const maxWidth = viewportWidth <= 640
     ? Math.max(minWidth, Math.floor(viewportWidth * 0.84))

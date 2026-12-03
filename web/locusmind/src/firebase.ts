@@ -2,11 +2,11 @@ import { getApp, getApps, initializeApp } from "firebase/app";
 import {
   GithubAuthProvider,
   getAuth,
-  getRedirectResult,
-  reauthenticateWithRedirect,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
   type User,
+  type UserCredential,
 } from "firebase/auth";
 
 const firebaseConfig = {
@@ -20,15 +20,13 @@ export const isFirebaseConfigured = Object.values(firebaseConfig).every(
   (value) => typeof value === "string" && value.length > 0,
 );
 
-export const auth = isFirebaseConfigured
-  ? getAuth(
-      getApps().length > 0 ? getApp() : initializeApp(firebaseConfig),
-    )
+const app = isFirebaseConfigured
+  ? getApps().length > 0
+    ? getApp()
+    : initializeApp(firebaseConfig)
   : null;
 
-const REPOSITORY_AUTH_KEY = "locusmind.github-reauth.v1";
-type GithubSession = { userId: string; token: string };
-let redirectResult: Promise<GithubSession | null> | null = null;
+export const auth = app ? getAuth(app) : null;
 
 function githubRepositoryProvider(): GithubAuthProvider {
   const provider = new GithubAuthProvider();
@@ -36,51 +34,29 @@ function githubRepositoryProvider(): GithubAuthProvider {
   return provider;
 }
 
+function githubSession(result: UserCredential): { userId: string; token: string } {
+  const token = GithubAuthProvider.credentialFromResult(result)?.accessToken;
+  if (!token) throw new Error("GitHub did not provide an access token. Reconnect GitHub to continue.");
+  return { userId: result.user.uid, token };
+}
+
 export async function signInWithGithub(): Promise<{ userId: string; token: string }> {
   if (!auth) {
     throw new Error("Firebase is not configured.");
   }
 
-  const result = await signInWithPopup(auth, githubRepositoryProvider());
-  const token = GithubAuthProvider.credentialFromResult(result)?.accessToken;
-  if (!token) {
-    throw new Error("GitHub did not provide an access token. Reconnect GitHub to select a repository.");
-  }
-  return { userId: result.user.uid, token };
+  return githubSession(await signInWithPopup(auth, githubRepositoryProvider()));
 }
 
-export async function beginGithubRepositoryAuthorization(user: User): Promise<void> {
-  sessionStorage.setItem(REPOSITORY_AUTH_KEY, user.uid);
-  try {
-    await reauthenticateWithRedirect(user, githubRepositoryProvider());
-    throw new Error("Could not start GitHub authorization.");
-  } catch (error) {
-    sessionStorage.removeItem(REPOSITORY_AUTH_KEY);
-    throw error;
+export async function reconnectGithub(user: User): Promise<{ userId: string; token: string }> {
+  if (!auth || auth.currentUser?.uid !== user.uid) {
+    throw new Error("The signed-in account changed. Please sign in again.");
   }
-}
-
-export function completeGithubRepositoryAuthorization(): Promise<GithubSession | null> {
-  if (!redirectResult) {
-    redirectResult = (async () => {
-      const expectedUserId = sessionStorage.getItem(REPOSITORY_AUTH_KEY);
-      if (!expectedUserId) return null;
-      try {
-        if (!auth) throw new Error("Firebase is not configured.");
-        const result = await getRedirectResult(auth);
-        if (!result || result.operationType !== "reauthenticate" ||
-            result.user.uid !== expectedUserId || auth.currentUser?.uid !== expectedUserId) {
-          throw new Error("GitHub authorization was not completed for the signed-in account.");
-        }
-        const token = GithubAuthProvider.credentialFromResult(result)?.accessToken;
-        if (!token) throw new Error("GitHub did not provide an access token.");
-        return { userId: expectedUserId, token };
-      } finally {
-        sessionStorage.removeItem(REPOSITORY_AUTH_KEY);
-      }
-    })();
+  const session = githubSession(await reauthenticateWithPopup(user, githubRepositoryProvider()));
+  if (session.userId !== user.uid || auth.currentUser?.uid !== user.uid) {
+    throw new Error("GitHub authorization was not completed for the signed-in account.");
   }
-  return redirectResult;
+  return session;
 }
 
 export async function signOutFromFirebase(): Promise<void> {

@@ -4,16 +4,20 @@ const fileSchema = z
   .object({
     id: z.string().uuid(),
     path: z.string().min(1),
-    type: z.enum(["markdown", "excalidraw"]),
+    type: z.enum(["markdown", "excalidraw", "code"]),
     content: z.string(),
     updatedAt: z.string().datetime(),
   })
   .superRefine((file, context) => {
-    const extension = file.type === "markdown" ? ".md" : ".excalidraw";
-    if (!file.path.toLowerCase().endsWith(extension)) {
+    const lowerPath = file.path.toLowerCase();
+    const validExtension = file.type === "code" ||
+      (file.type === "markdown" ? lowerPath.endsWith(".md") || lowerPath.endsWith(".markdown") : lowerPath.endsWith(".excalidraw"));
+    if (!validExtension) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `File type must use the ${extension} extension.`,
+        message: file.type === "markdown"
+          ? "Markdown files must use the .md or .markdown extension."
+          : "Drawing files must use the .excalidraw extension.",
         path: ["path"],
       });
     }
@@ -88,6 +92,13 @@ export type Workspace = z.infer<typeof workspaceSchema>;
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type GithubBase = z.infer<typeof githubBaseSchema>;
 
+export function getWorkspaceFileType(path: string): WorkspaceFile["type"] {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "markdown";
+  if (lower.endsWith(".excalidraw")) return "excalidraw";
+  return "code";
+}
+
 export function mergeGithubFiles(
   workspace: Workspace,
   repository: GithubBase["repository"],
@@ -95,14 +106,21 @@ export function mergeGithubFiles(
   commit: string | null,
   imported: WorkspaceFile[],
 ): Workspace {
-  const localPaths = new Set(workspace.files.map((file) => file.path));
-  const previousPaths = new Set(
-    workspace.githubBase?.repository.id === repository.id
-      ? workspace.githubBase.files.map((file) => file.path)
-      : [],
+  const sameRepository = workspace.githubBase?.repository.id === repository.id;
+  const previousPaths = new Set(sameRepository ? workspace.githubBase?.files.map((file) => file.path) : []);
+  const changingBranch = sameRepository && workspace.githubBase?.branch !== branch;
+  const preservedFiles = changingBranch
+    ? workspace.files.filter((file) => !previousPaths.has(file.path))
+    : workspace.files;
+  const localPaths = new Set(preservedFiles.map((file) => file.path));
+  const conflicting = imported.find((file) => localPaths.has(file.path));
+  if (changingBranch && conflicting) {
+    throw new Error(`Cannot switch branches because local file "${conflicting.path}" conflicts with a file on the target branch.`);
+  }
+  const additions = imported.filter(
+    (file) => !localPaths.has(file.path) && (changingBranch || !previousPaths.has(file.path)),
   );
-  const additions = imported.filter((file) => !localPaths.has(file.path) && !previousPaths.has(file.path));
-  const allFiles = [...workspace.files, ...additions];
+  const allFiles = [...preservedFiles, ...additions];
   const filePaths = new Set(allFiles.map((file) => file.path));
   const folders = new Set(workspace.folders);
   for (const folder of workspace.folders) {
@@ -225,7 +243,7 @@ export function createFile(
   path: string,
 ): WorkspaceFile {
   const normalizedPath = path.trim().replace(/^\/+|\/+$/g, "");
-  const extension = type === "markdown" ? ".md" : ".excalidraw";
+  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : ".ts";
   const finalPath = normalizedPath.endsWith(extension)
     ? normalizedPath
     : `${normalizedPath}${extension}`;
@@ -237,7 +255,7 @@ export function createFile(
     content:
       type === "markdown"
         ? `# ${finalPath.split("/").at(-1)?.replace(/\.md$/, "") ?? "Untitled"}\n\n`
-        : drawingStarter,
+        : type === "excalidraw" ? drawingStarter : "",
     updatedAt: new Date().toISOString(),
   };
 }
@@ -260,8 +278,8 @@ export function getUniquePath(
   folders: string[] = [],
   parent?: string,
 ): string {
-  const folder = parent ?? (type === "markdown" ? "notes" : "drawings");
-  const extension = type === "markdown" ? ".md" : ".excalidraw";
+  const folder = parent ?? (type === "markdown" ? "notes" : type === "excalidraw" ? "drawings" : "");
+  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : ".ts";
   const existing = new Set([...folders, ...files.map((file) => file.path)]);
   const prefix = folder ? `${folder}/` : "";
   let index = 1;

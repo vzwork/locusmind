@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronRight, FileImage, FileText, Folder } from "lucide-react";
+import { ChevronRight, FileCode2, FileImage, FileText, Folder } from "lucide-react";
 import { getFileName, getFolderPath, type Workspace, type WorkspaceFile } from "../workspace";
 import type { Selection } from "../explorer/types";
 import type { Navigate } from "../explorer/useWorkspaceSelection";
@@ -122,7 +122,7 @@ export function Breadcrumbs({ workspace, rootName, folders, selection, activeFil
                     </button>
                   ))}
                   {childFiles.map((file) => {
-                    const Icon = file.type === "markdown" ? FileText : FileImage;
+                    const Icon = file.type === "markdown" ? FileText : file.type === "excalidraw" ? FileImage : FileCode2;
                     return (
                       <button type="button" className="breadcrumb-menu-item" key={file.id} aria-current={file.id === activeFile?.id ? "page" : undefined} onClick={() => select({ type: "file", file })}>
                         <Icon size={15} aria-hidden="true" />

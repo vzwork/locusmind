@@ -12,6 +12,7 @@ import {
   getFileName,
   getFolderPath,
   getUniquePath,
+  getWorkspaceFileType,
   type Workspace,
   type WorkspaceFile,
 } from "../workspace";
@@ -101,17 +102,18 @@ export function useExplorerActions({
     const name = value.trim();
     if (!name) return "A file name cannot be empty.";
 
-    const requested = name.match(/\.(md|excalidraw)$/i)?.[1].toLowerCase();
-    const type: WorkspaceFile["type"] =
-      requested === "md" ? "markdown" : requested === "excalidraw" ? "excalidraw" : file.type;
-    const baseName = name.replace(/\.(md|excalidraw)$/i, "").replace(/[\\/]/g, "-");
+    const hasExtension = /\.[^./]+$/.test(name);
+    const currentExtension = file.path.match(/\.[^./]+$/)?.[0] ?? (file.type === "markdown" ? ".md" : ".ts");
+    const requestedName = hasExtension ? name : `${name}${currentExtension}`;
+    const type = getWorkspaceFileType(requestedName);
+    const normalizedName = type === "markdown"
+      ? requestedName.replace(/\.(md|markdown)$/i, ".md")
+      : requestedName;
+    const baseName = normalizedName.replace(/[\\/]/g, "-");
     if (!baseName || baseName === "." || baseName === "..") {
       return "Choose a valid file name.";
     }
-    const path = joinPath(
-      getFolderPath(file.path),
-      `${baseName}${type === "markdown" ? ".md" : ".excalidraw"}`,
-    );
+    const path = joinPath(getFolderPath(file.path), baseName);
     if (allFolders.includes(path)) return "A folder with that name already exists.";
     if (workspace.files.some((other) => other.id !== file.id && other.path === path)) {
       return "A file with that name already exists.";
@@ -120,7 +122,7 @@ export function useExplorerActions({
       const changes: Partial<WorkspaceFile> =
         type === file.type
           ? { path }
-          : { path, type, content: type === "markdown" ? "" : drawingStarter };
+          : { path, type, content: type === "markdown" || type === "code" ? "" : drawingStarter };
       const now = new Date().toISOString();
       setWorkspace((current) => ({
         ...current,
