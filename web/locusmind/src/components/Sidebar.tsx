@@ -98,6 +98,8 @@ export function Sidebar({
         </button>
       </div>
 
+      {children}
+
       <div className="workspace-picker-wrap" ref={workspaceMenuRef}>
         <button
           ref={workspaceButtonRef}
@@ -115,17 +117,10 @@ export function Sidebar({
         </button>
         {repositoryPickerOpen && (
           <div className="workspace-menu" id="workspace-menu">
-            {user ? repositoryPicker : (
-              <button className="workspace-menu-action" onClick={onLeaveWorkspace}>
-                <LogIn size={15} />
-                Sign in to choose a repository
-              </button>
-            )}
+            {repositoryPicker}
           </div>
         )}
       </div>
-
-      {children}
 
       <div className="sidebar-bottom">
         {!repositoryName && (

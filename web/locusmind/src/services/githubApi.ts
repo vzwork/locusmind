@@ -51,7 +51,7 @@ export const githubApi = createApi({
     getGithubBranches: builder.query<{ branches: string[]; defaultBranch: string }, SelectedRepository>({
       async queryFn(repository, api, _extraOptions) {
         const token = (api.getState() as { auth: { githubToken: string | null } }).auth.githubToken;
-        if (!token) return { error: { status: "CUSTOM_ERROR", error: "Reconnect GitHub to load branches." } };
+        if (!token && repository.private) return { error: { status: "CUSTOM_ERROR", error: "Reconnect GitHub to load branches." } };
         try {
           return { data: await listGithubBranches(repository, token, api.signal) };
         } catch (error) {
@@ -67,7 +67,7 @@ export const githubApi = createApi({
     getGithubRepositoryTree: builder.query<GithubTreeSnapshot, RepositoryTreeArg>({
       async queryFn({ repository, branch }, api) {
         const token = (api.getState() as { auth: { githubToken: string | null } }).auth.githubToken;
-        if (!token) return { error: { status: "CUSTOM_ERROR", error: "Reconnect GitHub to load the repository tree." } };
+        if (!token && repository.private) return { error: { status: "CUSTOM_ERROR", error: "Reconnect GitHub to load the repository tree." } };
         try {
           return { data: await loadGithubTree(repository, token, api.signal, branch) };
         } catch (error) {

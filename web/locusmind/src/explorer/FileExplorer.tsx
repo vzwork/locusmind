@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getFolderPath, getGithubChanges, type Workspace } from "../workspace";
+import { getFolderPath, getGithubChanges, type Workspace, type WorkspaceFile } from "../workspace";
 import { ExplorerRow } from "./ExplorerRow";
 import { TrashDropZone } from "./TrashDropZone";
 import { isWithinFolder, joinPath } from "./paths";
@@ -17,11 +17,12 @@ type Props = {
   navigate: Navigate;
   actions: ExplorerActions;
   collapse: CollapsedFolders;
+  onOpenPinnedFile: (file: WorkspaceFile) => void;
 };
 
 // A VS Code style file tree: a flat list of rows with roving keyboard focus
 // (arrows, Enter/F2 to rename, Delete) and drag and drop to move or delete.
-export function FileExplorer({ workspace, query, selection, navigate, actions, collapse }: Props) {
+export function FileExplorer({ workspace, query, selection, navigate, actions, collapse, onOpenPinnedFile }: Props) {
   const rowElements = useRef(new Map<string, HTMLElement>());
   const pendingFocus = useRef<string | null>(null);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -233,6 +234,9 @@ export function FileExplorer({ workspace, query, selection, navigate, actions, c
                 }}
                 registerElement={registerElement}
                 onActivate={() => activate(row)}
+                onDoubleClick={() => {
+                  if (row.kind === "file" && renamingKey !== row.key) onOpenPinnedFile(row.file);
+                }}
                 onToggle={() => collapse.toggle(row.path)}
                 onFocus={() => setFocusedKey(row.key)}
                 onCommitRename={(value, viaKeyboard) => commitRename(row, value, viaKeyboard)}

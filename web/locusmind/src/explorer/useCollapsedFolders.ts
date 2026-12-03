@@ -1,7 +1,11 @@
 import { useCallback, useState } from "react";
+import type { Workspace } from "../workspace";
+import { workspaceFolders } from "./paths";
 
-export function useCollapsedFolders() {
-  const [collapsed, setCollapsed] = useState<string[]>([]);
+export function useCollapsedFolders(initialWorkspace: Workspace) {
+  const [collapsed, setCollapsed] = useState<string[]>(() =>
+    initialWorkspace.githubBase ? workspaceFolders(initialWorkspace) : [],
+  );
 
   const toggle = useCallback((folder: string) => {
     setCollapsed((current) =>
@@ -13,6 +17,10 @@ export function useCollapsedFolders() {
 
   const collapse = useCallback((folder: string) => {
     setCollapsed((current) => (current.includes(folder) ? current : [...current, folder]));
+  }, []);
+
+  const collapseAll = useCallback((folders: string[]) => {
+    setCollapsed(folders);
   }, []);
 
   const expand = useCallback((folder: string) => {
@@ -30,7 +38,7 @@ export function useCollapsedFolders() {
     setCollapsed((current) => current.map(rewrite));
   }, []);
 
-  return { collapsed, toggle, collapse, expand, reveal, remap };
+  return { collapsed, toggle, collapse, collapseAll, expand, reveal, remap };
 }
 
 export type CollapsedFolders = ReturnType<typeof useCollapsedFolders>;

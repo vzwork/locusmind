@@ -4,6 +4,7 @@ export type EditorTab = {
   fileId: string;
   path: string;
   isDirty: boolean;
+  isPreview: boolean;
 };
 
 type EditorState = {
@@ -27,14 +28,32 @@ const editorSlice = createSlice({
         existing.path = path;
         if (isDirty !== undefined) existing.isDirty = isDirty;
       } else {
-        state.tabs.push({ fileId, path, isDirty: isDirty ?? false });
+        const previewIndex = state.tabs.findIndex((tab) => tab.isPreview);
+        const tab = { fileId, path, isDirty: isDirty ?? false, isPreview: true };
+        if (previewIndex < 0) state.tabs.push(tab);
+        else state.tabs[previewIndex] = tab;
       }
       state.activeFileId = fileId;
     },
-    setActiveEditorTab(state, action: PayloadAction<string>) {
-      if (state.tabs.some((tab) => tab.fileId === action.payload)) {
+    setActiveEditorTab(state, action: PayloadAction<string | null>) {
+      if (action.payload === null || state.tabs.some((tab) => tab.fileId === action.payload)) {
         state.activeFileId = action.payload;
       }
+    },
+    pinEditorTab(state, action: PayloadAction<string>) {
+      const tab = state.tabs.find(({ fileId }) => fileId === action.payload);
+      if (tab) tab.isPreview = false;
+    },
+    updateEditorTabs(state, action: PayloadAction<{ fileId: string; path: string; isDirty?: boolean }[]>) {
+      const files = new Map(action.payload.map((file) => [file.fileId, file]));
+      state.tabs = state.tabs.filter((tab) => files.has(tab.fileId));
+      for (const tab of state.tabs) {
+        const file = files.get(tab.fileId);
+        if (!file) continue;
+        tab.path = file.path;
+        if (file.isDirty !== undefined) tab.isDirty = file.isDirty;
+      }
+      if (state.activeFileId && !files.has(state.activeFileId)) state.activeFileId = null;
     },
     setEditorTabDirty(state, action: PayloadAction<{ fileId: string; isDirty: boolean }>) {
       const tab = state.tabs.find(({ fileId }) => fileId === action.payload.fileId);
@@ -58,6 +77,8 @@ const editorSlice = createSlice({
 export const {
   openEditorTab,
   setActiveEditorTab,
+  pinEditorTab,
+  updateEditorTabs,
   setEditorTabDirty,
   closeEditorTab,
   clearEditorTabs,

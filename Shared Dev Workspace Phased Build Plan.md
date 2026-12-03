@@ -66,8 +66,9 @@ Set up the app shell and GitHub sign-in that every later phase builds on.
 - [ ] Configure one GitHub OAuth App in Firebase Authentication, requesting the `repo` scope (no GitHub App)
 - [x] Take the GitHub token from the Firebase sign-in result, and retire the local GitHub App code exchange function
 - [x] List the signed-in user's repos with RTK Query
+- [x] Let guests open public repositories by owner/name; include the selected repository in shareable URLs
 - [x] Keep the token in Redux memory only; never persist it or include it in logs
-- [x] Re-authorize after a page reload, since the token is memory-only (GitHub skips the consent screen once access was granted)
+- [x] Re-authorize after a page reload, since the token is memory-only: use a redirect on the matching HTTPS Firebase auth domain and a popup elsewhere
 - [x] Add a strict Content Security Policy to reduce XSS risk to the in-memory token
 - [x] Keep all GitHub API access behind one module (e.g. `getGitHubClient()`) so the token source can change later
 

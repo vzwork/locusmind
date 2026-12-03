@@ -14,6 +14,7 @@ type Props = {
   dragProps: HTMLAttributes<HTMLDivElement>;
   registerElement: (key: string, element: HTMLDivElement | null) => void;
   onActivate: () => void;
+  onDoubleClick: () => void;
   onToggle: () => void;
   onFocus: () => void;
   onCommitRename: (value: string, viaKeyboard: boolean) => string | null;
@@ -33,6 +34,7 @@ export function ExplorerRow({
   dragProps,
   registerElement,
   onActivate,
+  onDoubleClick,
   onToggle,
   onFocus,
   onCommitRename,
@@ -66,6 +68,7 @@ export function ExplorerRow({
       aria-label={status ? `${row.name}, ${status} since ${baseline}` : undefined}
       title={status ? `${row.path} (${status} since ${baseline})` : row.path}
       onClick={onActivate}
+      onDoubleClick={onDoubleClick}
       onFocus={onFocus}
       {...(renaming ? {} : dragProps)}
     >

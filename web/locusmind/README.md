@@ -44,14 +44,25 @@ deployed clients still use it.
 4. Add the local and production hostnames under Firebase Authentication's
    authorized domains.
 
+For automatic redirect re-authorization, serve the app over HTTPS on the
+same host configured as `VITE_FIREBASE_AUTH_DOMAIN`. For example, use the
+Firebase Hosting `PROJECT_ID.firebaseapp.com` domain and configure the GitHub
+OAuth App callback as `https://PROJECT_ID.firebaseapp.com/__/auth/handler`.
+For `web.app` or custom domains, follow Firebase's [redirect setup guidance](https://firebase.google.com/docs/auth/web/redirect-best-practices)
+and update the OAuth callback accordingly. GitHub OAuth Apps have one callback
+URL, so changing it can affect existing clients.
+
 The OAuth App client secret belongs in Firebase, never in `.env.local` or
 frontend code. Firebase handles the OAuth exchange and the app requests the
 `repo` scope, including read and write access to private repositories.
 The GitHub token lives only in Redux memory; Redux DevTools is disabled, and
 tokens saved by older versions are removed from local storage on startup.
-After a reload, choose **Reconnect GitHub** to re-authorize the same account.
-If GitHub rejects a revoked or expired token, reconnect again. Firebase and
-GitHub configuration is optional for guest access.
+After a reload, the app automatically redirects to re-authorize the same GitHub
+account on a matching HTTPS auth domain. On localhost or other mismatched
+domains, it attempts a popup instead. Browsers may block automatic popups; if
+that happens, use **Reconnect GitHub** to open it. If GitHub rejects a revoked
+or expired token, reconnect again. Firebase and GitHub configuration is
+optional for guest access.
 
 Visitors open the guest workspace by default unless already signed in. Use
 **Sign in** in the workspace to open the GitHub sign-in screen. The guest
@@ -59,8 +70,18 @@ workspace is stored in the browser and remains available on return. It is
 separate from signed-in workspaces and is not merged when signing in. Clearing
 browser storage removes locally stored workspaces.
 
+Guests can open a public repository from the repository dropdown by entering
+`owner/repository`. Public imports and branch lists use unauthenticated GitHub
+requests and are subject to GitHub's lower anonymous rate limits. Guests can
+edit their local workspace but must sign in to create branches or sync.
+
+The selected repository appears in the URL as `?repo=owner/repository`, while
+the file or folder remains in the URL hash. Opening a repository link imports
+it into the current workspace, preserving local files as described below.
+Private repositories require access through the signed-in GitHub account.
+
 After GitHub sign-in, signed-in users can open the repository dropdown at the
-top of the sidebar and select a repository. The app loads a cached file tree for
+bottom of the sidebar and select a repository. The app loads a cached file tree for
 the chosen branch and imports supported text files, including Markdown and
 common code/config formats, plus Excalidraw files. Individual files larger than
 2 MB and binary/unsupported files are left out of the editor.
@@ -72,6 +93,7 @@ the signed-in GitHub account, choosing private or public visibility. Creation
 does not switch repositories; select the new repository to import it.
 The selected repository appears in the repository dropdown. The imported
 repository and its base commit are stored with the workspace in this browser.
+Folders are collapsed when a repository is selected or its workspace is reloaded.
 RTK Query loads and caches the repository list. If GitHub rejects the token,
 repository access is cleared and the user can reconnect without signing out.
 Selecting the same repository again imports newly added remote files and updates
@@ -92,9 +114,9 @@ remain in the workspace and are not included in that commit.
 ## Current scope
 
 The app supports browsing, searching, creating, editing, renaming, deleting,
-and downloading workspace files. Markdown and code use CodeMirror 6, with
-language support for JavaScript/TypeScript, Python, HTML, CSS, JSON, and
-Markdown; Markdown also has a rendered preview. Drawings use the Excalidraw canvas. Users can
+and downloading workspace files. Markdown uses a text editor with a rendered
+preview. Code files use CodeMirror 6, with language support for
+JavaScript/TypeScript, Python, HTML, CSS, and JSON. Drawings use the Excalidraw canvas. Users can
 continue as a guest or authenticate with GitHub through Firebase Auth.
 For Markdown, **Split** shows the editor and live preview side by side. Drag
 the divider to resize them, or focus it and use the arrow keys (Shift for
@@ -104,6 +126,10 @@ for guests and each signed-in account on that browser. Authentication and import
 do not automatically sync or commit data to GitHub or Firebase.
 Open file tabs, the active tab, and unsaved indicators are kept in Redux UI
 state; repository trees and branch lists use RTK Query caching.
+The sidebar's **Open Editors** section lists open tabs. Opening a file uses a
+replaceable preview tab (shown in italics); double-click its file explorer row,
+tab, or Open Editors entry, or edit the file, to keep it open. Closing a tab
+does not delete the file.
 
 In the file explorer, green **N** marks files not present in a previously saved
 local version and amber **M** marks files whose content or name has changed since
@@ -114,6 +140,8 @@ and deleted files are listed separately. Unsupported/binary files, symbolic
 links, submodules, and text files larger than 2 MB are not imported or included
 in this comparison.
 
+The explorer's repository or local workspace heading collapses the file tree;
+its adjacent buttons create notes, drawings, code files, and folders.
 The explorer works like the VS Code file explorer. Folders are listed before
 files; click a file to open it, or click a folder to select it and toggle it open
 (selecting a folder closes the current file). Selection is reflected in the URL

@@ -8,8 +8,12 @@ import {
   listGithubBranches,
   loadGithubTree,
   loadSelectedRepository,
+  parseGithubRepositoryName,
+  repositoryNameFromUrl,
+  resolveGithubRepository,
   saveSelectedRepository,
   syncGithubWorkspace,
+  urlWithRepository,
 } from "../src/github.ts";
 import { store } from "../src/app/store.ts";
 import { clearGithubToken, setGithubToken } from "../src/app/authSlice.ts";
@@ -60,14 +64,86 @@ test("GitHub client never sends its token to another origin", () => {
   }
 });
 
+test("repository URLs preserve the selected file and other parameters", () => {
+  const url = new URL("https://example.test/?view=split#/src/app.ts");
+  const next = urlWithRepository(url, "Owner/my.repo");
+  assert.equal(next, "/?view=split&repo=Owner/my.repo#/src/app.ts");
+  assert.equal(repositoryNameFromUrl(new URL(next, url)), "Owner/my.repo");
+  assert.equal(urlWithRepository(new URL(next, url), null), "/?view=split#/src/app.ts");
+  for (const invalid of ["owner", "../repo", "owner/..", "owner/repo/extra", "https://github.com/owner/repo"]) {
+    assert.throws(() => parseGithubRepositoryName(invalid), /owner\/repository/);
+  }
+});
+
+test("guests can resolve and import public repositories without authorization headers", async () => {
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    const data = url.endsWith("/repos/owner/repo-1")
+      ? { ...repository(1), private: false, default_branch: "main" }
+      : url.endsWith("/git/ref/heads/main") ? { object: { sha: "commit1" } }
+      : url.endsWith("/git/commits/commit1") ? { tree: { sha: "tree1" } }
+      : url.endsWith("/git/trees/tree1?recursive=1") ? { truncated: false, tree: [
+        { path: "README.md", type: "blob", mode: "100644", sha: "blob1" },
+      ] }
+      : url.endsWith("/git/blobs/blob1") ? { encoding: "base64", content: btoa("public content") }
+      : url.includes("/branches?") ? [{ name: "main" }]
+      : null;
+    assert.ok(data, `Unexpected request ${url}`);
+    return new Response(JSON.stringify(data));
+  };
+  const signal = new AbortController().signal;
+  const selected = await resolveGithubRepository("owner/repo-1", null, signal);
+  assert.deepEqual(selected, { id: 1, full_name: "owner/repo-1", private: false });
+  const result = await importGithubRepository(selected, null, signal);
+  assert.equal(result.files[0].content, "public content");
+  assert.deepEqual(await listGithubBranches(selected, null, signal), { branches: ["main"], defaultBranch: "main" });
+  const cachedTree = await store.dispatch(githubApi.endpoints.getGithubRepositoryTree.initiate({ repository: selected })).unwrap();
+  assert.equal(cachedTree.entries[0].path, "README.md");
+  assert.deepEqual(
+    await store.dispatch(githubApi.endpoints.getGithubBranches.initiate(selected)).unwrap(),
+    { branches: ["main"], defaultBranch: "main" },
+  );
+  assert.ok(requests.every(({ options }) => !options.headers.has("Authorization")));
+  await assert.rejects(importGithubRepository(repository(1), null, signal), /private repository/);
+});
+
+test("guest repository lookup reports inaccessible and invalid responses", async () => {
+  const signal = new AbortController().signal;
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  await assert.rejects(resolveGithubRepository("owner/missing", null, signal), /not found or not accessible/);
+  globalThis.fetch = async () => new Response(null, { status: 401 });
+  await assert.rejects(resolveGithubRepository("owner/repo-1", null, signal), /unauthenticated request/);
+  globalThis.fetch = async () => new Response(JSON.stringify(repository(1)));
+  await assert.rejects(resolveGithubRepository("owner/repo-1", null, signal), /private repository/);
+  globalThis.fetch = async () => new Response("{}");
+  await assert.rejects(resolveGithubRepository("owner/repo-1", null, signal), /invalid repository details/);
+});
+
 test("Firebase GitHub sign-in and reconnect request repo scope and require the same account", async () => {
   const { createServer } = await import("vite");
   const user = { uid: "user-1" };
   globalThis.githubAuthTest = {
-    auth: { currentUser: user },
+    auth: { currentUser: user, authStateReady: async () => {} },
     result: { user, accessToken: "test-token" },
+    redirectResult: null,
     scopes: [],
   };
+  const sessionValues = new Map();
+  const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { location: { protocol: "http:", host: "localhost:5173" } },
+  });
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (key) => sessionValues.get(key) ?? null,
+      setItem: (key, value) => sessionValues.set(key, value),
+      removeItem: (key) => sessionValues.delete(key),
+    },
+  });
   const server = await createServer({
     configFile: false,
     define: {
@@ -101,7 +177,21 @@ test("Firebase GitHub sign-in and reconnect request repo scope and require the s
           }
           export const getAuth = () => globalThis.githubAuthTest.auth;
           export const signInWithPopup = async () => globalThis.githubAuthTest.result;
-          export const reauthenticateWithPopup = async () => globalThis.githubAuthTest.result;
+          export const reauthenticateWithPopup = async (user) => {
+            globalThis.githubAuthTest.popupUser = user;
+            if (globalThis.githubAuthTest.popupError) throw globalThis.githubAuthTest.popupError;
+            return globalThis.githubAuthTest.result;
+          };
+          export const getRedirectResult = async () => {
+            if (globalThis.githubAuthTest.redirectError) throw globalThis.githubAuthTest.redirectError;
+            return globalThis.githubAuthTest.redirectResult;
+          };
+          export const reauthenticateWithRedirect = async (user) => {
+            globalThis.githubAuthTest.redirectUser = user;
+            if (globalThis.githubAuthTest.redirectStartError) throw globalThis.githubAuthTest.redirectStartError;
+            globalThis.githubAuthTest.redirectStarted();
+            return new Promise(() => {});
+          };
           export const signOut = async () => {};
         `;
       },
@@ -118,9 +208,89 @@ test("Firebase GitHub sign-in and reconnect request repo scope and require the s
     await assert.rejects(firebase.reconnectGithub(user), /signed-in account/);
     globalThis.githubAuthTest.auth.currentUser = { uid: "other" };
     await assert.rejects(firebase.reconnectGithub(user), /account changed/);
+
+    globalThis.githubAuthTest.auth.currentUser = user;
+    globalThis.githubAuthTest.result = { user, accessToken: "restored-token" };
+    assert.deepEqual(await firebase.restoreGithubSession(), { userId: user.uid, token: "restored-token" });
+    assert.equal(globalThis.githubAuthTest.popupUser, user);
+    assert.equal(sessionValues.size, 0);
+    assert.equal(globalThis.githubAuthTest.scopes.at(-1), "repo");
+    assert.equal(firebase.restoreGithubSession(), firebase.restoreGithubSession());
+
+    globalThis.window.location = { protocol: "https:", host: "example.test" };
+    const redirectStarted = new Promise((resolve) => { globalThis.githubAuthTest.redirectStarted = resolve; });
+    const redirect = await server.ssrLoadModule("/src/firebase.ts?redirect");
+    const redirectPromise = redirect.restoreGithubSession();
+    await redirectStarted;
+    assert.equal(globalThis.githubAuthTest.redirectUser, user);
+    assert.equal(sessionValues.get("locusmind.github-reconnect-redirect"), user.uid);
+    assert.equal(globalThis.githubAuthTest.scopes.at(-1), "repo");
+    assert.equal(redirectPromise, redirect.restoreGithubSession());
+
+    globalThis.githubAuthTest.redirectResult = { user, accessToken: "restored-token" };
+    const restored = await server.ssrLoadModule("/src/firebase.ts?restored");
+    assert.deepEqual(await restored.restoreGithubSession(), { userId: user.uid, token: "restored-token" });
+    assert.equal(sessionValues.size, 0);
+
+    sessionValues.set("locusmind.github-reconnect-redirect", user.uid);
+    globalThis.githubAuthTest.redirectResult = { user: { uid: "other" }, accessToken: "wrong-token" };
+    const wrongAccount = await server.ssrLoadModule("/src/firebase.ts?wrong-account");
+    await assert.rejects(wrongAccount.restoreGithubSession(), /signed-in account/);
+    assert.equal(sessionValues.size, 0);
+
+    sessionValues.set("locusmind.github-reconnect-redirect", user.uid);
+    globalThis.githubAuthTest.redirectResult = null;
+    const interrupted = await server.ssrLoadModule("/src/firebase.ts?interrupted");
+    await assert.rejects(interrupted.restoreGithubSession(), /authorization did not complete/);
+    assert.equal(sessionValues.size, 0);
+
+    globalThis.githubAuthTest.redirectStartError = new Error("Cannot start redirect");
+    const startFailed = await server.ssrLoadModule("/src/firebase.ts?start-failed");
+    await assert.rejects(startFailed.restoreGithubSession(), /Cannot start redirect/);
+    assert.equal(sessionValues.size, 0);
+    globalThis.githubAuthTest.redirectStartError = null;
+
+    sessionValues.set("locusmind.github-reconnect-redirect", user.uid);
+    globalThis.githubAuthTest.auth.currentUser = { uid: "other" };
+    const changedAccount = await server.ssrLoadModule("/src/firebase.ts?changed-account");
+    await assert.rejects(changedAccount.restoreGithubSession(), /account changed/);
+    assert.equal(sessionValues.size, 0);
+    globalThis.githubAuthTest.auth.currentUser = user;
+
+    sessionValues.set("locusmind.github-reconnect-redirect", user.uid);
+    globalThis.githubAuthTest.redirectError = new Error("Redirect unavailable");
+    const failed = await server.ssrLoadModule("/src/firebase.ts?failed");
+    await assert.rejects(failed.restoreGithubSession(), /Redirect unavailable/);
+    assert.equal(sessionValues.size, 0);
+    globalThis.githubAuthTest.redirectError = null;
+
+    globalThis.window.location = { protocol: "http:", host: "localhost:5173" };
+    sessionValues.set("locusmind.github-reconnect-redirect", user.uid);
+    const legacyInterrupted = await server.ssrLoadModule("/src/firebase.ts?legacy-interrupted");
+    assert.deepEqual(await legacyInterrupted.restoreGithubSession(), { userId: user.uid, token: "restored-token" });
+    assert.equal(sessionValues.size, 0);
+
+    globalThis.githubAuthTest.popupError = Object.assign(new Error("Popup blocked"), { code: "auth/popup-blocked" });
+    const blocked = await server.ssrLoadModule("/src/firebase.ts?blocked");
+    await assert.rejects(blocked.restoreGithubSession(), /popup was blocked.*Reconnect GitHub/);
+    globalThis.githubAuthTest.popupError = null;
+
+    globalThis.githubAuthTest.result = { user, accessToken: null };
+    const noToken = await server.ssrLoadModule("/src/firebase.ts?no-token");
+    await assert.rejects(noToken.restoreGithubSession(), /did not provide an access token/);
+
+    globalThis.githubAuthTest.auth.currentUser = null;
+    globalThis.githubAuthTest.popupUser = null;
+    const guest = await server.ssrLoadModule("/src/firebase.ts?guest");
+    assert.equal(await guest.restoreGithubSession(), null);
+    assert.equal(globalThis.githubAuthTest.popupUser, null);
   } finally {
     await server.close();
     delete globalThis.githubAuthTest;
+    if (originalSessionStorage) Object.defineProperty(globalThis, "sessionStorage", originalSessionStorage);
+    else delete globalThis.sessionStorage;
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else delete globalThis.window;
   }
 });
 
@@ -716,6 +886,18 @@ test("the open repository dropdown lists available repositories and their select
     assert.match(html, /disabled=""><span class="repository-option-copy"><span class="repository-option-name">owner\/repo-3/);
     assert.doesNotMatch(html, /role="dialog"/);
     assert.doesNotMatch(html, /Save version/);
+    const guestHtml = renderToStaticMarkup(createElement(Sidebar, {
+      user: null, repositoryName: null,
+      repositoryPickerOpen: true, importing: false,
+      repositoryPicker: createElement(RepositoryPicker, {
+        guest: true, token: null, repositories: null, pending: false, loadError: "",
+        authorizationFailed: false, onRetry() {}, onReconnect() {}, selected: null,
+        importing: false, creating: false, onCreatingChange() {}, async onSelect() {},
+      }),
+      onClose() {}, onRepositoryPickerOpenChange() {}, onLeaveWorkspace() {},
+    }));
+    assert.match(guestHtml, /Open a public repository/);
+    assert.match(guestHtml, /owner\/repository/);
   } finally {
     await server.close();
   }

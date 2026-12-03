@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Check, Lock, Plus, Search } from "lucide-react";
-import { createGithubRepository, GithubAuthorizationError, type GithubRepository, type SelectedRepository } from "../github";
+import { createGithubRepository, GithubAuthorizationError, resolveGithubRepository, type GithubRepository, type SelectedRepository } from "../github";
 
 type Props = {
   token: string | null;
+  guest: boolean;
   repositories: GithubRepository[] | null;
   pending: boolean;
   loadError: string;
@@ -18,7 +19,7 @@ type Props = {
   onSelect: (repository: SelectedRepository) => Promise<void>;
 };
 
-export function RepositoryPicker({ token, repositories, pending, loadError, authorizationFailed, onRetry, onReconnect, onAuthorizationExpired, selected, importing, creating, onCreatingChange, onSelect }: Props) {
+export function RepositoryPicker({ token, guest, repositories, pending, loadError, authorizationFailed, onRetry, onReconnect, onAuthorizationExpired, selected, importing, creating, onCreatingChange, onSelect }: Props) {
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const [showCreate, setShowCreate] = useState(false);
@@ -30,7 +31,7 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
     repository.full_name.toLowerCase().includes(query.trim().toLowerCase()),
   );
 
-  async function select(repository: GithubRepository) {
+  async function select(repository: SelectedRepository) {
     setError("");
     try {
       await onSelect(repository);
@@ -40,6 +41,20 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
         return;
       }
       setError(reason instanceof Error ? reason.message : "Could not import the repository.");
+    }
+  }
+
+  async function openPublicRepository(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    onCreatingChange(true);
+    try {
+      const repository = await resolveGithubRepository(query, null, new AbortController().signal);
+      await onSelect(repository);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not open the repository.");
+    } finally {
+      onCreatingChange(false);
     }
   }
 
@@ -72,7 +87,13 @@ export function RepositoryPicker({ token, repositories, pending, loadError, auth
   return (
     <div>
       {importing && <p className="repository-loading" role="status">Importing repository…</p>}
-      {repositories === null ? (
+      {guest ? (
+        <form className="repository-create" onSubmit={(event) => { void openPublicRepository(event); }}>
+          <label htmlFor="public-repository">Open a public repository</label>
+          <input id="public-repository" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="owner/repository" required autoFocus disabled={importing || creating} />
+          <button type="submit" className="workspace-menu-action" disabled={importing || creating || !query.trim()}>Open repository</button>
+        </form>
+      ) : repositories === null ? (
         <>
           {pending ? (
             <p className="repository-loading" role="status">

@@ -117,6 +117,13 @@ export function useWorkspaceSelection(
   }, []);
 
   useEffect(() => {
+    if (!location.selection && location.error) {
+      const next = selectionFromUrl(workspace);
+      if (next.selection) setLocation(next);
+    }
+  }, [workspace, location.selection, location.error]);
+
+  useEffect(() => {
     function syncLocation() {
       const next = selectionFromUrl(workspace);
       setLocation(next);

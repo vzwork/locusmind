@@ -24,9 +24,11 @@ const textFileExtensions = new Set([
 ]);
 const textFileNames = new Set(["makefile", "dockerfile", "gemfile", "rakefile", "procfile", "justfile"]);
 
-function githubFailure(response: Response, action: string): Error {
+function githubFailure(response: Response, action: string, authenticated = true): Error {
   if (response.status === 401) {
-    return new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.");
+    return authenticated
+      ? new GithubAuthorizationError("GitHub authorization expired. Sign in again to continue.")
+      : new Error("GitHub rejected the unauthenticated request. Sign in to continue.");
   }
   const retryAfter = response.headers.get("retry-after");
   if (response.status === 429 || retryAfter !== null ||
@@ -40,7 +42,7 @@ function githubFailure(response: Response, action: string): Error {
         : " Try again later.";
     return new Error(`GitHub rate limit reached. ${action} could not continue.${retryMessage}`);
   }
-  if (response.status === 403) return new Error(`GitHub denied permission to ${action}. Check that your account has repository write access.`);
+  if (response.status === 403) return new Error(`GitHub denied permission to ${action}. Check your repository access.`);
   return new Error(`${action} failed (GitHub HTTP ${response.status}).`);
 }
 
@@ -114,7 +116,7 @@ export type GithubTreeSnapshot = {
 };
 
 async function getRepositoryJson(
-  token: string,
+  token: string | null,
   base: string,
   signal: AbortSignal,
   path: string,
@@ -122,7 +124,7 @@ async function getRepositoryJson(
   const response = await githubFetch(token, `${base}${path}`, { signal });
   if (!response.ok) {
     if (response.status === 401 || response.status === 403 || response.status === 429) {
-      throw githubFailure(response, "read the repository");
+      throw githubFailure(response, "read the repository", Boolean(token));
     }
     if (response.status === 409 && path.startsWith("/git/ref/heads/")) {
       const error = z.object({ message: z.string() }).safeParse(await response.json());
@@ -135,6 +137,46 @@ async function getRepositoryJson(
   return response.json();
 }
 
+export function parseGithubRepositoryName(value: string): string {
+  const name = value.trim();
+  if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})\/[a-zA-Z0-9_.-]+$/.test(name) ||
+      name.endsWith("/.") || name.endsWith("/..")) {
+    throw new Error("Enter a GitHub repository as owner/repository.");
+  }
+  return name;
+}
+
+export function repositoryNameFromUrl(url: URL): string | null {
+  return url.searchParams.get("repo");
+}
+
+export function urlWithRepository(url: URL, name: string | null): string {
+  if (name) url.searchParams.set("repo", parseGithubRepositoryName(name));
+  else url.searchParams.delete("repo");
+  return `${url.pathname}${url.search.replace(/%2F/gi, "/")}${url.hash}`;
+}
+
+export async function resolveGithubRepository(
+  name: string,
+  token: string | null,
+  signal: AbortSignal,
+): Promise<SelectedRepository> {
+  const fullName = parseGithubRepositoryName(name);
+  const path = `/repos/${fullName.split("/").map(encodeURIComponent).join("/")}`;
+  const response = await githubFetch(token, path, { signal });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403 || response.status === 429) {
+      throw githubFailure(response, "read the repository", Boolean(token));
+    }
+    if (response.status === 404) throw new Error("Repository not found or not accessible on GitHub.");
+    throw new Error(`Could not load the GitHub repository (HTTP ${response.status}).`);
+  }
+  const parsed = selectedRepositorySchema.safeParse(await response.json());
+  if (!parsed.success) throw new Error("GitHub returned invalid repository details.");
+  if (!token && parsed.data.private) throw new Error("Sign in to open a private repository.");
+  return parsed.data;
+}
+
 function repositoryApiBase(repository: SelectedRepository): string {
   const parts = repository.full_name.split("/");
   if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
@@ -143,10 +185,11 @@ function repositoryApiBase(repository: SelectedRepository): string {
 
 export async function loadGithubTree(
   repository: SelectedRepository,
-  token: string,
+  token: string | null,
   signal: AbortSignal,
   requestedBranch?: string,
 ): Promise<GithubTreeSnapshot> {
+  if (!token && repository.private) throw new Error("Sign in to open a private repository.");
   const base = repositoryApiBase(repository);
   const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(
     await getRepositoryJson(token, base, signal, ""),
@@ -175,11 +218,12 @@ export async function loadGithubTree(
 
 export async function importGithubRepository(
   repository: SelectedRepository,
-  token: string,
+  token: string | null,
   signal: AbortSignal,
   requestedBranch?: string,
   cachedTree?: GithubTreeSnapshot,
 ): Promise<{ branch: string; commit: string | null; files: WorkspaceFile[] }> {
+  if (!token && repository.private) throw new Error("Sign in to open a private repository.");
   const tree = cachedTree ?? await loadGithubTree(repository, token, signal, requestedBranch);
   if (requestedBranch && tree.branch !== requestedBranch) {
     throw new Error("The cached GitHub tree does not match the selected branch.");
@@ -229,20 +273,21 @@ export function getGithubSyncChanges(base: GithubBase, files: WorkspaceFile[]) {
 
 export async function listGithubBranches(
   repository: SelectedRepository,
-  token: string,
+  token: string | null,
   signal: AbortSignal,
 ): Promise<{ branches: string[]; defaultBranch: string }> {
+  if (!token && repository.private) throw new Error("Sign in to open a private repository.");
   const parts = repository.full_name.split("/");
   if (parts.length !== 2 || parts.some((part) => !part)) throw new Error("Invalid GitHub repository name.");
   const base = `/repos/${parts.map(encodeURIComponent).join("/")}`;
   const metadataResponse = await githubFetch(token, base, { signal });
-  if (!metadataResponse.ok) throw githubFailure(metadataResponse, "load branches");
+  if (!metadataResponse.ok) throw githubFailure(metadataResponse, "load branches", Boolean(token));
   const metadata = z.object({ id: z.number(), default_branch: z.string().min(1) }).parse(await metadataResponse.json());
   if (metadata.id !== repository.id) throw new Error("The selected repository no longer matches GitHub.");
   const branches: string[] = [];
   for (let page = 1; ; page += 1) {
     const response = await githubFetch(token, `${base}/branches?per_page=100&page=${page}`, { signal });
-    if (!response.ok) throw githubFailure(response, "load branches");
+    if (!response.ok) throw githubFailure(response, "load branches", Boolean(token));
     const parsed = z.array(z.object({ name: z.string().min(1) })).safeParse(await response.json());
     if (!parsed.success) throw new Error("GitHub returned an invalid branch list.");
     branches.push(...parsed.data.map(({ name }) => name));

@@ -26,6 +26,7 @@ import {
   auth,
   isFirebaseConfigured,
   reconnectGithub,
+  restoreGithubSession,
   signInWithGithub,
   signOutFromFirebase,
 } from "./firebase";
@@ -35,8 +36,10 @@ import {
   clearEditorTabs,
   closeEditorTab,
   openEditorTab,
+  pinEditorTab,
   setActiveEditorTab,
   setEditorTabDirty,
+  updateEditorTabs,
 } from "./app/editorSlice";
 import { useAppDispatch, useAppSelector, useAppStore } from "./app/hooks";
 import { githubApi, useGetGithubBranchesQuery, useLazyGetGithubRepositoryTreeQuery } from "./services/githubApi";
@@ -44,9 +47,10 @@ import { removeLegacyGithubTokens } from "./legacyGithubTokens";
 import { Sidebar } from "./components/Sidebar";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { RepositoryPicker } from "./components/RepositoryPicker";
-import { createGithubBranch, getGithubSyncChanges, GithubAuthorizationError, importGithubRepository, loadSelectedRepository, saveSelectedRepository, syncGithubWorkspace, type SelectedRepository } from "./github";
+import { createGithubBranch, getGithubSyncChanges, GithubAuthorizationError, importGithubRepository, loadSelectedRepository, repositoryNameFromUrl, resolveGithubRepository, saveSelectedRepository, syncGithubWorkspace, urlWithRepository, type SelectedRepository } from "./github";
 import { useGithubRepositories } from "./useGithubRepositories";
 import { ExplorerPanel } from "./explorer/ExplorerPanel";
+import { workspaceFolders } from "./explorer/paths";
 import type { Notice } from "./explorer/types";
 import { useCollapsedFolders } from "./explorer/useCollapsedFolders";
 import { useExplorerActions } from "./explorer/useExplorerActions";
@@ -101,25 +105,48 @@ export default function App() {
       return;
     }
 
-    return onAuthStateChanged(
-      auth,
-      (nextUser) => {
-        if (previousUserId.current !== (nextUser?.uid ?? null)) {
-          dispatch(clearGithubToken());
-          dispatch(githubApi.util.resetApiState());
+    const firebaseAuth = auth;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    async function initialize() {
+      try {
+        const session = await restoreGithubSession();
+        if (!active) return;
+        if (session) {
+          if (firebaseAuth.currentUser?.uid !== session.userId) {
+            throw new Error("The signed-in account changed. Please sign in again.");
+          }
+          previousUserId.current = session.userId;
+          dispatch(setGithubToken(session.token));
         }
-        setUser(nextUser);
-        previousUserId.current = nextUser?.uid ?? null;
-        if (nextUser) {
-          setShowAuthScreen(false);
-        }
-        setAuthLoading(false);
-      },
-      (error) => {
-        setAuthError(error.message);
-        setAuthLoading(false);
-      },
-    );
+      } catch (error) {
+        if (!active) return;
+        setAuthError(error instanceof Error ? error.message : "Could not reconnect GitHub.");
+      }
+      if (!active) return;
+      unsubscribe = onAuthStateChanged(
+        firebaseAuth,
+        (nextUser) => {
+          if (previousUserId.current !== (nextUser?.uid ?? null)) {
+            dispatch(clearGithubToken());
+            dispatch(githubApi.util.resetApiState());
+          }
+          setUser(nextUser);
+          previousUserId.current = nextUser?.uid ?? null;
+          if (nextUser) setShowAuthScreen(false);
+          setAuthLoading(false);
+        },
+        (error) => {
+          setAuthError(error.message);
+          setAuthLoading(false);
+        },
+      );
+    }
+    void initialize();
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, [dispatch]);
 
   async function handleReconnect(currentUser: User) {
@@ -322,9 +349,12 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     }
   });
   const [repository, setRepository] = useState(repositoryState.repository);
+  const [urlRepository, setUrlRepository] = useState(() => repositoryNameFromUrl(new URL(window.location.href)));
+  const repositoryRef = useRef(repository);
+  repositoryRef.current = repository;
   const [repositoryError, setRepositoryError] = useState(repositoryState.error);
   const [branch, setBranch] = useState(initialState.workspace.githubBase?.branch ?? "");
-  const branchesQuery = useGetGithubBranchesQuery(repository ?? skipToken, { skip: !githubToken });
+  const branchesQuery = useGetGithubBranchesQuery(repository ?? skipToken, { skip: Boolean(user && !githubToken) });
   const [loadRepositoryTree] = useLazyGetGithubRepositoryTreeQuery();
 
   const expireAuthorization = useCallback((message: string) => {
@@ -365,13 +395,16 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     syncController.current?.abort();
   }, []);
 
-  const collapse = useCollapsedFolders();
+  const collapse = useCollapsedFolders(initialState.workspace);
   const { selection, locationError, activeFile, navigate } = useWorkspaceSelection(
     workspace,
     collapse.reveal,
   );
   useEffect(() => {
-    if (!activeFile) return;
+    if (!activeFile) {
+      dispatch(setActiveEditorTab(null));
+      return;
+    }
     const githubBase = workspace.githubBase;
     const baseFile = githubBase && repository && githubBase.repository.id === repository.id
       ? githubBase.files.find((file) => file.path === activeFile.path)
@@ -415,11 +448,16 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
   }, [notice]);
 
   useEffect(() => {
-    const fileIds = new Set(workspace.files.map((file) => file.id));
-    for (const tab of editorTabs) {
-      if (!fileIds.has(tab.fileId)) dispatch(closeEditorTab(tab.fileId));
-    }
-  }, [dispatch, editorTabs, workspace.files]);
+    const base = workspace.githubBase;
+    const baseFiles = base && repository && base.repository.id === repository.id
+      ? new Map(base.files.map((file) => [file.path, file.content]))
+      : null;
+    dispatch(updateEditorTabs(workspace.files.map((file) => ({
+      fileId: file.id,
+      path: file.path,
+      isDirty: baseFiles ? !baseFiles.has(file.path) || baseFiles.get(file.path) !== file.content : undefined,
+    }))));
+  }, [dispatch, repository?.id, workspace.files, workspace.githubBase]);
 
   function activateTab(fileId: string) {
     const file = workspace.files.find((candidate) => candidate.id === fileId);
@@ -441,6 +479,8 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
   }
 
   function updateFile(fileId: string, changes: Partial<WorkspaceFile>) {
+    if (changes.content !== undefined && workspaceRef.current.files.find((file) => file.id === fileId)?.content === changes.content) return;
+    dispatch(pinEditorTab(fileId));
     dispatch(setEditorTabDirty({ fileId, isDirty: true }));
     setWorkspace((current) => ({
       ...current,
@@ -476,16 +516,20 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     setDialog({ type: "reset" });
   }
 
-  async function importBranch(next: SelectedRepository, nextBranch?: string) {
-    if (!githubToken) throw new GithubAuthorizationError("Reconnect GitHub to import a repository.");
+  async function importBranch(next: SelectedRepository, nextBranch?: string, signal?: AbortSignal) {
+    if (user && !githubToken) throw new GithubAuthorizationError("Reconnect GitHub to import a repository.");
     const request = loadRepositoryTree({ repository: next, branch: nextBranch }, true);
     const controller = new AbortController();
+    const abort = () => { request.abort(); controller.abort(); };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
     importRequest.current = request;
     importController.current = controller;
     try {
       const tree = await request.unwrap();
       return await importGithubRepository(next, githubToken, controller.signal, nextBranch, tree);
     } finally {
+      signal?.removeEventListener("abort", abort);
       if (importRequest.current === request) importRequest.current = null;
       if (importController.current === controller) importController.current = null;
     }
@@ -578,21 +622,31 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     onReconnect();
   }
 
-  async function selectRepository(next: SelectedRepository) {
-    if (!userId) throw new Error("Sign in to select a repository.");
-    if (!githubToken) throw new Error("Reconnect GitHub to import a repository.");
+  async function selectRepository(next: SelectedRepository, options?: { signal?: AbortSignal; fromUrl?: boolean }) {
+    if (user && !githubToken) throw new Error("Reconnect GitHub to import a repository.");
+    if (!githubToken && next.private) throw new Error("Sign in to open a private repository.");
     if (!canPersist) throw new Error("Resolve the workspace storage error before importing.");
     if (importRequest.current) throw new Error("A repository import is already in progress.");
     const requestedBranch = next.id === repository?.id ? branch || undefined : undefined;
     setImportingRepository(true);
     try {
-      const result = await importBranch(next, requestedBranch);
+      const result = await importBranch(next, requestedBranch, options?.signal);
+      if (options?.signal?.aborted) return;
       const merged = mergeGithubFiles(workspaceRef.current, next, result.branch, result.commit, result.files);
       persistWorkspace(userId, merged);
-      saveSelectedRepository(userId, next);
+      if (userId) saveSelectedRepository(userId, next);
+      collapse.collapseAll(workspaceFolders(merged));
       workspaceRef.current = merged;
       setWorkspace(merged);
       setRepository(next);
+      if (!options?.fromUrl) {
+        const url = new URL(window.location.href);
+        const currentName = repositoryNameFromUrl(url);
+        if (currentName?.toLowerCase() !== next.full_name.toLowerCase()) {
+          window.history[currentName ? "pushState" : "replaceState"](null, "", urlWithRepository(url, next.full_name));
+        }
+        setUrlRepository(next.full_name);
+      }
       setBranch(result.branch);
       setRepositoryError("");
       setRepositoryPickerOpen(false);
@@ -609,7 +663,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
   }
 
   async function switchRepositoryBranch(nextBranch: string) {
-    if (!repository || !githubToken || !userId || !canPersist || importRequest.current) return;
+    if (!repository || (user && !githubToken) || !canPersist || importRequest.current) return;
     const base = workspaceRef.current.githubBase;
     if (!base || base.repository.id !== repository.id) {
       setRepositoryError("Import the repository before switching branches.");
@@ -641,6 +695,43 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     }
   }
 
+  const selectRepositoryRef = useRef(selectRepository);
+  selectRepositoryRef.current = selectRepository;
+  useEffect(() => {
+    const syncUrl = () => setUrlRepository(repositoryNameFromUrl(new URL(window.location.href)));
+    window.addEventListener("popstate", syncUrl);
+    return () => window.removeEventListener("popstate", syncUrl);
+  }, []);
+
+  useEffect(() => {
+    if (!urlRepository) {
+      if (repositoryRef.current) {
+        const name = repositoryRef.current.full_name;
+        window.history.replaceState(null, "", urlWithRepository(new URL(window.location.href), name));
+        setUrlRepository(name);
+      }
+      return;
+    }
+    if (repositoryRef.current?.full_name.toLowerCase() === urlRepository.toLowerCase()) return;
+    if ((userId && !githubToken) || !canPersist) return;
+    const controller = new AbortController();
+    async function openFromUrl() {
+      try {
+        const next = await resolveGithubRepository(urlRepository!, githubToken, controller.signal);
+        if (controller.signal.aborted) return;
+        await selectRepositoryRef.current(next, { signal: controller.signal, fromUrl: true });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const normalized = getQueryError(error);
+          if (normalized instanceof GithubAuthorizationError) expireAuthorization(normalized.message);
+          setRepositoryError(normalized.message);
+        }
+      }
+    }
+    void openFromUrl();
+    return () => controller.abort();
+  }, [urlRepository, githubToken, userId, canPersist, expireAuthorization]);
+
   async function addBranch(name: string) {
     const base = workspaceRef.current.githubBase;
     if (!repository || !githubToken || !base?.commit || !userId || branchActionPending) return;
@@ -662,7 +753,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
   const syncDisabledReason = !repository
     ? "Select a GitHub repository to sync."
     : !githubToken
-      ? "Reconnect GitHub to sync."
+      ? user ? "Reconnect GitHub to sync." : "Sign in to sync to GitHub."
       : !canPersist
         ? "Resolve the workspace storage error before syncing."
         : !workspace.githubBase || workspace.githubBase.repository.id !== repository.id
@@ -671,7 +762,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
   const branchChanges = workspace.githubBase ? getGithubSyncChanges(workspace.githubBase, workspace.files) : null;
   const branchDisabledReason = !repository
     ? ""
-    : !githubToken
+    : user && !githubToken
       ? "Reconnect GitHub to switch branches."
       : !workspace.githubBase || workspace.githubBase.repository.id !== repository.id
         ? "Import the repository before switching branches."
@@ -698,6 +789,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
           repositoryPicker={
             <RepositoryPicker
               token={githubToken}
+              guest={!user}
               repositories={githubRepositories.repositories}
               pending={githubRepositories.pending}
               loadError={githubRepositories.error}
@@ -716,6 +808,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
         >
           <ExplorerPanel
             workspace={workspace}
+            rootName={repository ? getFileName(repository.full_name) : workspace.name}
             selection={selection}
             navigate={navigate}
             actions={explorer}
@@ -724,13 +817,22 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
             onSearchChange={setSearch}
             onCreateFile={addFile}
             onCreateFolder={addFolder}
+            editorTabs={editorTabs}
+            activeTabId={activeTabId}
+            onActivateTab={activateTab}
+            onCloseTab={closeTab}
+            onPinTab={(fileId) => dispatch(pinEditorTab(fileId))}
+            onOpenPinnedFile={(file) => {
+              dispatch(openEditorTab({ fileId: file.id, path: file.path }));
+              dispatch(pinEditorTab(file.id));
+            }}
             branch={repository ? branch : undefined}
             branches={branchesQuery.currentData?.branches ?? []}
             branchesLoading={branchesQuery.isLoading}
             branchError={branchQueryError}
             branchDisabledReason={branchDisabledReason}
             onBranchChange={(nextBranch) => { void switchRepositoryBranch(nextBranch); }}
-            onCreateBranch={(name) => { void addBranch(name); }}
+            onCreateBranch={githubToken ? (name) => { void addBranch(name); } : undefined}
             onRetryBranches={() => { void branchesQuery.refetch(); }}
             onSync={() => {
               if (syncDisabledReason || !workspace.githubBase) return;
@@ -803,12 +905,13 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
         {editorTabs.length > 0 && (
           <div className="editor-tabs" role="tablist" aria-label="Open files">
             {editorTabs.map((tab) => (
-              <div className={`editor-tab${activeTabId === tab.fileId ? " active" : ""}`} key={tab.fileId}>
+              <div className={`editor-tab${activeTabId === tab.fileId ? " active" : ""}${tab.isPreview ? " preview" : ""}`} key={tab.fileId}>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTabId === tab.fileId}
                   onClick={() => activateTab(tab.fileId)}
+                  onDoubleClick={() => dispatch(pinEditorTab(tab.fileId))}
                   title={tab.path}
                 >
                   {tab.isDirty && <Circle size={8} className="editor-tab-dirty" aria-label="Unsaved changes" />}
@@ -836,7 +939,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
 
         {user && !githubToken && (
           <div className="storage-alert" role="status">
-            <span>Reconnect GitHub to load your repositories after a reload.</span>
+            <span>Reconnect GitHub to load your repositories.</span>
             <button onClick={reconnectWorkspace}>Reconnect GitHub</button>
           </div>
         )}
@@ -876,19 +979,26 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
         {activeFile ? (
           <article
             ref={documentRef}
-            className={`document-shell${activeFile.type === "excalidraw" ? " document-shell-drawing" : activeFile.type === "markdown" && viewMode === "split" ? " document-shell-split" : ""}`}
+            className={`document-shell${activeFile.type === "excalidraw" ? " document-shell-drawing" : activeFile.type === "code" ? " document-shell-code" : viewMode === "split" ? " document-shell-split" : ""}`}
           >
             {activeFile.type !== "excalidraw" ? (
               <>
-                {(activeFile.type === "code" || viewMode !== "preview") && (
+                {activeFile.type === "code" ? (
                   <CodeEditor
-                    id={activeFile.type === "markdown" ? "markdown-editor" : undefined}
                     path={activeFile.path}
                     value={activeFile.content}
-                    style={activeFile.type === "markdown" && viewMode === "split"
-                      ? { flex: `0 0 calc((100% - 12px) * ${splitPosition / 100})` }
-                      : undefined}
                     onChange={(content) => updateFile(activeFile.id, { content })}
+                  />
+                ) : viewMode !== "preview" && (
+                  <textarea
+                    className="markdown-editor"
+                    id="markdown-editor"
+                    style={viewMode === "split" ? { flex: `0 0 calc((100% - 12px) * ${splitPosition / 100})` } : undefined}
+                    value={activeFile.content}
+                    onChange={(event) => updateFile(activeFile.id, { content: event.target.value })}
+                    placeholder="Start writing..."
+                    aria-label="Markdown editor"
+                    spellCheck
                   />
                 )}
                 {activeFile.type === "markdown" && viewMode === "split" && (

@@ -365,7 +365,7 @@ select:focus-visible {
 .workspace-menu {
   position: absolute;
   z-index: 4;
-  top: calc(100% + 6px);
+  bottom: calc(100% + 6px);
   right: 0;
   left: 0;
   padding: 10px;
@@ -375,6 +375,102 @@ select:focus-visible {
   border-radius: 9px;
   background: #fff;
   box-shadow: 0 10px 28px #25253a1a;
+}
+
+.version-controls {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 35vh;
+  margin-top: auto;
+  overflow-y: auto;
+}
+
+.open-editors {
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 12px -4px 0;
+}
+
+.open-editors-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px;
+  border: 0;
+  color: #777b89;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.open-editors-list {
+  max-height: 20vh;
+  overflow-y: auto;
+}
+
+.open-editor {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 5px;
+  color: #5d6171;
+}
+
+.open-editor:hover {
+  background: #f0f1f5;
+}
+
+.open-editor.active {
+  color: #5e59b2;
+  background: #f0efff;
+}
+
+.open-editor button {
+  border: 0;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.open-editor-close {
+  display: grid;
+  flex: 0 0 24px;
+  place-items: center;
+  height: 24px;
+  padding: 0;
+}
+
+.open-editor-select {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px 0 0;
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.open-editor-select span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.open-editor.preview .open-editor-select span,
+.editor-tab.preview > button[role="tab"] span {
+  font-style: italic;
+}
+
+.open-editor .editor-tab-dirty {
+  flex: 0 0 auto;
+  fill: #7771c9;
+  color: #7771c9;
 }
 
 .workspace-menu-action {
@@ -510,11 +606,43 @@ select:focus-visible {
   margin-top: 12px;
 }
 
+.explorer-heading {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 12px -4px 0;
+}
+
+.explorer-heading-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px;
+  border: 0;
+  color: #777b89;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.explorer-heading-toggle svg {
+  flex: 0 0 auto;
+}
+
+.explorer-heading-toggle span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .section-actions {
   display: flex;
-  justify-content: flex-end;
+  flex: 0 0 auto;
   gap: 1px;
-  margin: 8px 4px 0;
 }
 
 .small-icon {
@@ -563,13 +691,24 @@ select:focus-visible {
   cursor: pointer;
 }
 
+.explorer-contents {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.explorer-contents[hidden] {
+  display: none;
+}
+
 .explorer {
   position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  margin: 12px -8px 0;
+  margin: 4px -8px 0;
 }
 
 .explorer-scroll {
@@ -583,12 +722,6 @@ select:focus-visible {
 .explorer-scroll.drop-root {
   background: #f3f2ff;
   box-shadow: inset 0 0 0 1px #c9c6f3;
-}
-
-.explorer-change-heading {
-  margin-top: 10px;
-  color: #777b89;
-  font-size: 11px;
 }
 
 .explorer-deleted {
@@ -1150,7 +1283,8 @@ select:focus-visible {
   padding: 0 64px;
 }
 
-.document-shell-drawing {
+.document-shell-drawing,
+.document-shell-code {
   width: 100%;
   max-width: none;
   padding: 0;
@@ -1164,7 +1298,7 @@ select:focus-visible {
   padding: 0;
 }
 
-.document-shell-split .code-editor,
+.document-shell-split .markdown-editor,
 .document-shell-split .markdown-preview {
   min-width: 0;
   min-height: 0;
@@ -1756,7 +1890,8 @@ select:focus-visible {
     padding: 0 36px;
   }
 
-  .document-shell-split {
+  .document-shell-split,
+  .document-shell-code {
     padding: 0;
   }
 }
@@ -1811,11 +1946,12 @@ select:focus-visible {
     padding: 0 20px;
   }
 
-  .document-shell-split {
+  .document-shell-split,
+  .document-shell-code {
     padding: 0;
   }
 
-  .document-shell-split .code-editor,
+  .document-shell-split .markdown-editor,
   .document-shell-split .markdown-preview {
     padding-right: 12px;
     padding-left: 12px;

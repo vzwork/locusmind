@@ -2,7 +2,9 @@ import { getApp, getApps, initializeApp } from "firebase/app";
 import {
   GithubAuthProvider,
   getAuth,
+  getRedirectResult,
   reauthenticateWithPopup,
+  reauthenticateWithRedirect,
   signInWithPopup,
   signOut,
   type User,
@@ -27,6 +29,8 @@ const app = isFirebaseConfigured
   : null;
 
 export const auth = app ? getAuth(app) : null;
+
+const reconnectRedirectKey = "locusmind.github-reconnect-redirect";
 
 function githubRepositoryProvider(): GithubAuthProvider {
   const provider = new GithubAuthProvider();
@@ -57,6 +61,63 @@ export async function reconnectGithub(user: User): Promise<{ userId: string; tok
     throw new Error("GitHub authorization was not completed for the signed-in account.");
   }
   return session;
+}
+
+let initialGithubSession: Promise<{ userId: string; token: string } | null> | undefined;
+
+export function restoreGithubSession(): Promise<{ userId: string; token: string } | null> {
+  if (!initialGithubSession) initialGithubSession = restoreGithubSessionOnce();
+  return initialGithubSession;
+}
+
+async function restoreGithubSessionOnce(): Promise<{ userId: string; token: string } | null> {
+  if (!auth) return null;
+
+  const sameOrigin = window.location.protocol === "https:" && window.location.host === firebaseConfig.authDomain;
+  const expectedUserId = sessionStorage.getItem(reconnectRedirectKey);
+  if (expectedUserId) {
+    let result: UserCredential | null;
+    try {
+      result = await getRedirectResult(auth);
+    } finally {
+      sessionStorage.removeItem(reconnectRedirectKey);
+    }
+    await auth.authStateReady();
+    if (result) {
+      const session = githubSession(result);
+      if (session.userId !== expectedUserId || auth.currentUser?.uid !== expectedUserId) {
+        throw new Error("GitHub authorization was not completed for the signed-in account.");
+      }
+      return session;
+    }
+    if (auth.currentUser?.uid !== expectedUserId) {
+      throw new Error("The signed-in account changed. Please sign in again.");
+    }
+    if (sameOrigin) throw new Error("GitHub authorization did not complete. Reconnect GitHub to continue.");
+  } else {
+    await auth.authStateReady();
+  }
+
+  const user = auth.currentUser;
+  if (!user) return null;
+  if (sameOrigin) {
+    sessionStorage.setItem(reconnectRedirectKey, user.uid);
+    try {
+      await reauthenticateWithRedirect(user, githubRepositoryProvider());
+    } catch (error) {
+      sessionStorage.removeItem(reconnectRedirectKey);
+      throw error;
+    }
+    throw new Error("GitHub authorization did not complete. Reconnect GitHub to continue.");
+  }
+  try {
+    return await reconnectGithub(user);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "auth/popup-blocked") {
+      throw new Error("Your GitHub authorization popup was blocked. Select Reconnect GitHub to continue.");
+    }
+    throw error;
+  }
 }
 
 export async function signOutFromFirebase(): Promise<void> {
