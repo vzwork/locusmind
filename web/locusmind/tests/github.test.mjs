@@ -4,6 +4,7 @@ import {
   createGithubRepository,
   createGithubBranch,
   GithubAuthorizationError,
+  GithubBranchChangedError,
   importGithubRepository,
   listGithubBranches,
   loadGithubTree,
@@ -625,12 +626,17 @@ test("sync refuses a changed branch before writing anything", async () => {
   const requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options });
-    return new Response(JSON.stringify(url.endsWith("/repos/owner/repo-1")
-      ? { id: 1, default_branch: "main" }
-      : { object: { sha: "commit2" } }));
+    const data = url.endsWith("/repos/owner/repo-1") ? { id: 1, default_branch: "main" }
+      : url.endsWith("/git/commits/commit2") ? { tree: { sha: "tree2" } }
+      : url.endsWith("/git/trees/tree2?recursive=1") ? { truncated: false, tree: [] }
+      : { object: { sha: "commit2" } };
+    return new Response(JSON.stringify(data));
   };
-  await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /changed since import/);
-  assert.ok(requests.every(({ options }) => options.method === "GET"));
+  await assert.rejects(
+    syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal),
+    (error) => error instanceof GithubBranchChangedError && error.remoteBase.commit === "commit2",
+  );
+  assert.ok(requests.every(({ options }) => options.method === undefined || options.method === "GET"));
 });
 
 test("sync refuses to overwrite a non-regular remote file", async () => {
@@ -657,11 +663,18 @@ test("sync stops if the branch changes while the commit is being prepared", asyn
     { sha: "tree2" },
     { sha: "commit2" },
     { object: { sha: "commit3" } },
+    { id: 1, default_branch: "main" },
+    { object: { sha: "commit3" } },
+    { tree: { sha: "tree3" } },
+    { truncated: false, tree: [] },
   ];
   let call = 0;
   globalThis.fetch = async () => new Response(JSON.stringify(responses[call++]));
-  await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /changed during sync/);
-  assert.equal(call, 7);
+  await assert.rejects(
+    syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal),
+    (error) => error instanceof GithubBranchChangedError && error.remoteBase.commit === "commit3",
+  );
+  assert.equal(call, 11);
 });
 
 test("sync reports a rejected branch update without claiming success", async () => {
@@ -765,12 +778,17 @@ test("sync detects if an empty repository was initialized elsewhere", async () =
   const requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options });
-    return new Response(JSON.stringify(url.endsWith("/repos/owner/repo-1")
-      ? { id: 1, default_branch: "main" }
-      : { object: { sha: "other" } }));
+    const data = url.endsWith("/repos/owner/repo-1") ? { id: 1, default_branch: "main" }
+      : url.endsWith("/git/commits/other") ? { tree: { sha: "tree-other" } }
+      : url.endsWith("/git/trees/tree-other?recursive=1") ? { truncated: false, tree: [] }
+      : { object: { sha: "other" } };
+    return new Response(JSON.stringify(data));
   };
-  await assert.rejects(syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal), /changed since import/i);
-  assert.ok(requests.every(({ options }) => options.method === "GET"));
+  await assert.rejects(
+    syncGithubWorkspace(base, [file("new.md", "new")], "token", new AbortController().signal),
+    (error) => error instanceof GithubBranchChangedError && error.remoteBase.commit === "other",
+  );
+  assert.ok(requests.every(({ options }) => options.method === undefined || options.method === "GET"));
 });
 
 test("sync detects a race when creating an empty repository branch", async () => {
@@ -841,10 +859,12 @@ test("the explorer shows creation controls below search without a section title"
   try {
     const { ExplorerPanel } = await server.ssrLoadModule("/src/explorer/ExplorerPanel.tsx");
     const html = renderToStaticMarkup(createElement(ExplorerPanel, {
+      rootName: "workspace",
       workspace: { files: [], folders: [], snapshots: [] },
-      selection: null, navigate() {}, actions: { allFolders: [] },
+      selection: null, navigate() {}, actions: { allFolders: [], pendingRename: null, error: null, clearError() {} },
       collapse: { collapsed: new Set() }, search: "", onSearchChange() {},
       onCreateFile() {}, onCreateFolder() {}, onSync() {}, syncDisabled: false, syncDisabledReason: "",
+      editorTabs: [], activeTabId: null, onActivateTab() {}, onCloseTab() {}, onPinTab() {}, onOpenPinnedFile() {},
     }));
     const searchIndex = html.indexOf('aria-label="Search files"');
     assert.ok(searchIndex >= 0);

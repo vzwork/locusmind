@@ -18,6 +18,8 @@ import {
   loadWorkspace,
   mergeGithubFiles,
   persistWorkspace,
+  mergeGithubBranch,
+  type GithubMergeChoice,
   type GithubBase,
   type WorkspaceFile,
 } from "./workspace";
@@ -47,7 +49,7 @@ import { removeLegacyGithubTokens } from "./legacyGithubTokens";
 import { Sidebar } from "./components/Sidebar";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { RepositoryPicker } from "./components/RepositoryPicker";
-import { createGithubBranch, getGithubSyncChanges, GithubAuthorizationError, importGithubRepository, loadSelectedRepository, repositoryNameFromUrl, resolveGithubRepository, saveSelectedRepository, syncGithubWorkspace, urlWithRepository, type SelectedRepository } from "./github";
+import { createGithubBranch, getGithubSyncChanges, GithubAuthorizationError, GithubBranchChangedError, importGithubRepository, loadSelectedRepository, repositoryNameFromUrl, resolveGithubRepository, saveSelectedRepository, syncGithubWorkspace, urlWithRepository, type SelectedRepository } from "./github";
 import { useGithubRepositories } from "./useGithubRepositories";
 import { ExplorerPanel } from "./explorer/ExplorerPanel";
 import { workspaceFolders } from "./explorer/paths";
@@ -56,6 +58,8 @@ import { useCollapsedFolders } from "./explorer/useCollapsedFolders";
 import { useExplorerActions } from "./explorer/useExplorerActions";
 import { useWorkspaceSelection } from "./explorer/useWorkspaceSelection";
 import { CodeEditor } from "./components/CodeEditor";
+import { PeerConnection, type PeerRepository } from "./components/PeerConnection";
+import { openLiveDocument, type LiveFileDocument } from "./liveDocuments";
 
 const DrawingEditor = lazy(() => import("./DrawingEditor"));
 
@@ -76,9 +80,18 @@ function getQueryError(error: unknown): Error {
   return new Error("GitHub request failed.");
 }
 
+function mergePreview(file: WorkspaceFile | undefined, deletedLabel: string): string {
+  if (!file) return deletedLabel;
+  if (!file.content) return "(empty file)";
+  return file.content.length > 1_000
+    ? `${file.content.slice(0, 1_000)}\n... (truncated)`
+    : file.content;
+}
+
 type WorkspaceDialog =
   | { type: "reset" }
-  | { type: "sync"; base: GithubBase; files: WorkspaceFile[]; message: string };
+  | { type: "sync"; base: GithubBase; files: WorkspaceFile[]; message: string }
+  | { type: "merge"; base: GithubBase; localFiles: WorkspaceFile[]; remoteBase: GithubBase; choices: Record<string, GithubMergeChoice>; error?: string };
 
 export default function App() {
   const dispatch = useAppDispatch();
@@ -400,6 +413,77 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     workspace,
     collapse.reveal,
   );
+  const [liveDocuments, setLiveDocuments] = useState<Map<string, LiveFileDocument>>(() => new Map());
+  const [liveDocumentError, setLiveDocumentError] = useState("");
+  const [peerActive, setPeerActive] = useState(false);
+  const [peerVisible, setPeerVisible] = useState(false);
+  const peerStructure = useRef("");
+  const liveDocumentsRef = useRef(liveDocuments);
+  liveDocumentsRef.current = liveDocuments;
+  const updateFileRef = useRef<(fileId: string, changes: Partial<WorkspaceFile>) => void>(() => {});
+
+  const workspaceStructure = JSON.stringify(workspace.files.map(({ id, path, type }) => [id, path, type]));
+  const openFileIds = (peerActive ? workspace.files.map((file) => file.id) : editorTabs.map((tab) => tab.fileId)).join(",");
+  useEffect(() => {
+    if (peerActive && peerStructure.current !== workspaceStructure) {
+      setPeerActive(false);
+      setPeerVisible(false);
+      setNotice({ message: "Peer sync disconnected because the workspace file list changed." });
+    }
+  }, [peerActive, workspaceStructure]);
+
+  useEffect(() => {
+    let active = true;
+    const sessions = new Map<string, LiveFileDocument>();
+    const observers = new Map<string, () => void>();
+    setLiveDocuments(new Map());
+    liveDocumentsRef.current = new Map();
+    setLiveDocumentError("");
+
+    const files = openFileIds
+      .split(",")
+      .filter(Boolean)
+      .map((fileId) => workspaceRef.current.files.find((file) => file.id === fileId))
+      .filter((file): file is WorkspaceFile => Boolean(file));
+
+    void Promise.all(files.map(async (file) => {
+      try {
+        const session = await openLiveDocument({
+          workspaceId: workspace.id,
+          fileId: file.id,
+          initialContent: file.content,
+        });
+        if (!active) {
+          void session.destroy();
+          return;
+        }
+        const observer = () => updateFileRef.current(file.id, { content: session.text.toString() });
+        session.text.observe(observer);
+        sessions.set(file.id, session);
+        observers.set(file.id, observer);
+        const next = new Map(sessions);
+        liveDocumentsRef.current = next;
+        setLiveDocuments(next);
+        observer();
+      } catch (error) {
+        if (active) {
+          setLiveDocumentError(error instanceof Error ? error.message : "Could not open a live document.");
+        }
+      }
+    }));
+
+    return () => {
+      active = false;
+      for (const [fileId, session] of sessions) {
+        const observer = observers.get(fileId);
+        if (observer) session.text.unobserve(observer);
+        void session.destroy();
+      }
+      sessions.clear();
+      liveDocumentsRef.current = new Map();
+    };
+  }, [openFileIds, userId, workspace.id]);
+
   useEffect(() => {
     if (!activeFile) {
       dispatch(setActiveEditorTab(null));
@@ -480,6 +564,15 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
 
   function updateFile(fileId: string, changes: Partial<WorkspaceFile>) {
     if (changes.content !== undefined && workspaceRef.current.files.find((file) => file.id === fileId)?.content === changes.content) return;
+    if (changes.content !== undefined) {
+      const liveDocument = liveDocumentsRef.current.get(fileId);
+      if (liveDocument && liveDocument.text.toString() !== changes.content) {
+        liveDocument.document.transact(() => {
+          liveDocument.text.delete(0, liveDocument.text.length);
+          if (changes.content) liveDocument.text.insert(0, changes.content);
+        });
+      }
+    }
     dispatch(pinEditorTab(fileId));
     dispatch(setEditorTabDirty({ fileId, isDirty: true }));
     setWorkspace((current) => ({
@@ -491,6 +584,7 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
       ),
     }));
   }
+  updateFileRef.current = updateFile;
 
   function resizeSplit(clientX: number) {
     const bounds = documentRef.current?.getBoundingClientRect();
@@ -545,8 +639,15 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
       syncController.current = controller;
       setSyncing(true);
       setSyncError("");
+      let filesAtCommit: WorkspaceFile[] = [];
       try {
-        const commit = await syncGithubWorkspace(dialog.base, dialog.files, githubToken, controller.signal, dialog.message);
+        filesAtCommit = workspaceRef.current.files.map((file) => {
+          const liveDocument = liveDocumentsRef.current.get(file.id);
+          return liveDocument
+            ? { ...file, content: liveDocument.text.toString() }
+            : file;
+        });
+        const commit = await syncGithubWorkspace(dialog.base, filesAtCommit, githubToken, controller.signal, dialog.message);
         if (controller.signal.aborted) return;
         dispatch(githubApi.util.invalidateTags([{ type: "GithubTree", id: dialog.base.repository.id }]));
         const currentBase = workspaceRef.current.githubBase;
@@ -555,26 +656,85 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
         }
         setWorkspace((current) => ({
           ...current,
-          githubBase: { ...dialog.base, commit, files: dialog.files },
+          githubBase: { ...dialog.base, commit, files: filesAtCommit },
         }));
         workspaceRef.current = {
           ...workspaceRef.current,
-          githubBase: { ...dialog.base, commit, files: dialog.files },
+          githubBase: { ...dialog.base, commit, files: filesAtCommit },
         };
-        for (const file of dialog.files) {
-          dispatch(setEditorTabDirty({ fileId: file.id, isDirty: false }));
+        for (const file of filesAtCommit) {
+          const currentFile = workspaceRef.current.files.find(({ id }) => id === file.id);
+          const liveDocument = liveDocumentsRef.current.get(file.id);
+          dispatch(setEditorTabDirty({
+            fileId: file.id,
+            isDirty: currentFile?.content !== file.content ||
+              (liveDocument !== undefined && liveDocument.text.toString() !== file.content),
+          }));
         }
         setDialog(null);
         setNotice({ message: `Synced workspace to ${dialog.base.repository.full_name}.` });
       } catch (error) {
         if (!controller.signal.aborted) {
-          if (error instanceof GithubAuthorizationError) expireAuthorization(error.message);
+          if (error instanceof GithubBranchChangedError) {
+            const localFiles = workspaceRef.current.files.map((file) => {
+              const liveDocument = liveDocumentsRef.current.get(file.id);
+              return liveDocument
+                ? { ...file, content: liveDocument.text.toString() }
+                : file;
+            });
+            setDialog({
+              type: "merge",
+              base: dialog.base,
+              localFiles,
+              remoteBase: error.remoteBase,
+              choices: {},
+            });
+          } else if (error instanceof GithubAuthorizationError) expireAuthorization(error.message);
           else setSyncError(error instanceof Error ? error.message : "Could not sync the workspace to GitHub.");
         }
       } finally {
         syncController.current = null;
         setSyncing(false);
       }
+      return;
+    }
+
+    if (dialog.type === "merge") {
+      let merged: ReturnType<typeof mergeGithubBranch>;
+      try {
+        merged = mergeGithubBranch(
+          dialog.base.files,
+          dialog.localFiles,
+          dialog.remoteBase.files,
+          dialog.choices,
+          workspaceRef.current.folders,
+        );
+      } catch (error) {
+        setDialog({
+          ...dialog,
+          error: error instanceof Error ? error.message : "The branch merge could not be applied.",
+        });
+        return;
+      }
+      if (merged.conflicts.some((path) => !dialog.choices[path])) return;
+
+      const nextWorkspace = {
+        ...workspaceRef.current,
+        files: merged.files,
+        githubBase: dialog.remoteBase,
+      };
+      for (const liveDocument of liveDocumentsRef.current.values()) {
+        const file = merged.files.find(({ id }) => id === liveDocument.fileId);
+        if (!file || liveDocument.text.toString() === file.content) continue;
+        liveDocument.document.transact(() => {
+          liveDocument.text.delete(0, liveDocument.text.length);
+          if (file.content) liveDocument.text.insert(0, file.content);
+        });
+      }
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+      setDialog(null);
+      setNotice({ message: "Merged the latest GitHub branch. Review the changes before syncing." });
       return;
     }
 
@@ -622,20 +782,30 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     onReconnect();
   }
 
-  async function selectRepository(next: SelectedRepository, options?: { signal?: AbortSignal; fromUrl?: boolean }) {
+  async function selectRepository(next: SelectedRepository, options?: { signal?: AbortSignal; fromUrl?: boolean; branch?: string; peerImport?: boolean }) {
     if (user && !githubToken) throw new Error("Reconnect GitHub to import a repository.");
     if (!githubToken && next.private) throw new Error("Sign in to open a private repository.");
     if (!canPersist) throw new Error("Resolve the workspace storage error before importing.");
     if (importRequest.current) throw new Error("A repository import is already in progress.");
-    const requestedBranch = next.id === repository?.id ? branch || undefined : undefined;
+    const requestedBranch = options?.branch ?? (next.id === repository?.id ? branch || undefined : undefined);
     setImportingRepository(true);
     try {
       const result = await importBranch(next, requestedBranch, options?.signal);
       if (options?.signal?.aborted) return;
+      const currentBase = workspaceRef.current.githubBase;
+      if (options?.peerImport && currentBase?.repository.id === next.id && currentBase.branch !== result.branch) {
+        const changes = getGithubSyncChanges(currentBase, workspaceRef.current.files);
+        if (changes.added.length || changes.modified.length || changes.deleted.length) {
+          throw new Error("Commit or discard uncommitted changes before switching to the host's branch.");
+        }
+      }
       const merged = mergeGithubFiles(workspaceRef.current, next, result.branch, result.commit, result.files);
       persistWorkspace(userId, merged);
       if (userId) saveSelectedRepository(userId, next);
       collapse.collapseAll(workspaceFolders(merged));
+      if (options?.peerImport) {
+        peerStructure.current = JSON.stringify(merged.files.map(({ id, path, type }) => [id, path, type]));
+      }
       workspaceRef.current = merged;
       setWorkspace(merged);
       setRepository(next);
@@ -660,6 +830,15 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
     } finally {
       setImportingRepository(false);
     }
+  }
+
+  async function preparePeerRepository(host: PeerRepository, signal: AbortSignal) {
+    if (host.private) throw new Error("Sign in to open the host's private repository.");
+    const base = workspaceRef.current.githubBase;
+    if (base?.repository.full_name.toLowerCase() === host.name.toLowerCase() && base.branch === host.branch) return;
+    const next = await resolveGithubRepository(host.name, githubToken, signal);
+    if (signal.aborted) return;
+    await selectRepository(next, { signal, branch: host.branch, peerImport: true });
   }
 
   async function switchRepositoryBranch(nextBranch: string) {
@@ -773,6 +952,10 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
             : "";
   const branchQueryError = branchesQuery.error ? getQueryError(branchesQuery.error).message : "";
   const syncChanges = dialog?.type === "sync" ? getGithubSyncChanges(dialog.base, dialog.files) : null;
+  const mergeConflicts = dialog?.type === "merge"
+    ? mergeGithubBranch(dialog.base.files, dialog.localFiles, dialog.remoteBase.files, dialog.choices).conflicts
+    : [];
+  const activeLiveDocument = activeFile ? liveDocuments.get(activeFile.id) ?? null : null;
 
   return (
     <div className={`app-shell${sidebarOpen ? "" : " sidebar-closed"}`}>
@@ -874,6 +1057,19 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
             />
           </div>
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                if (!peerActive) {
+                  peerStructure.current = workspaceStructure;
+                  setPeerActive(true);
+                }
+                setPeerVisible(true);
+              }}
+            >
+              {peerActive ? "Peer sync" : "Connect peer"}
+            </button>
             {activeFile?.type === "markdown" && (
               <div className="view-switch" role="group" aria-label="View">
                 <button
@@ -976,29 +1172,42 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
           </div>
         )}
 
+        {liveDocumentError && (
+          <div className="storage-alert" role="alert">
+            <AlertCircle size={17} />
+            <span>Live document error: {liveDocumentError}</span>
+          </div>
+        )}
+
         {activeFile ? (
           <article
             ref={documentRef}
             className={`document-shell${activeFile.type === "excalidraw" ? " document-shell-drawing" : activeFile.type === "code" ? " document-shell-code" : viewMode === "split" ? " document-shell-split" : ""}`}
           >
-            {activeFile.type !== "excalidraw" ? (
+            {!activeLiveDocument ? (
+              <p className="repository-loading" role={liveDocumentError ? "alert" : "status"}>
+                {liveDocumentError || "Loading live document…"}
+              </p>
+            ) : activeFile.type !== "excalidraw" ? (
               <>
                 {activeFile.type === "code" ? (
                   <CodeEditor
                     path={activeFile.path}
-                    value={activeFile.content}
+                    value={activeLiveDocument.text.toString()}
                     onChange={(content) => updateFile(activeFile.id, { content })}
+                    collaborativeText={activeLiveDocument.text}
+                    awareness={activeLiveDocument.awareness}
                   />
                 ) : viewMode !== "preview" && (
-                  <textarea
-                    className="markdown-editor"
+                  <CodeEditor
+                    className="markdown-code-editor"
                     id="markdown-editor"
+                    path={activeFile.path}
                     style={viewMode === "split" ? { flex: `0 0 calc((100% - 12px) * ${splitPosition / 100})` } : undefined}
-                    value={activeFile.content}
-                    onChange={(event) => updateFile(activeFile.id, { content: event.target.value })}
-                    placeholder="Start writing..."
-                    aria-label="Markdown editor"
-                    spellCheck
+                    value={activeLiveDocument.text.toString()}
+                    onChange={(content) => updateFile(activeFile.id, { content })}
+                    collaborativeText={activeLiveDocument.text}
+                    awareness={activeLiveDocument.awareness}
                   />
                 )}
                 {activeFile.type === "markdown" && viewMode === "split" && (
@@ -1043,7 +1252,8 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
               <Suspense fallback={<div className="drawing-editor-wrap">Loading drawing…</div>}>
                 <DrawingEditor
                   key={activeFile.id}
-                  content={activeFile.content}
+                  content={activeLiveDocument.text.toString()}
+                  text={activeLiveDocument.text}
                   onChange={(content) => updateFile(activeFile.id, { content })}
                 />
               </Suspense>
@@ -1091,6 +1301,20 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
           </div>
         )}
       </main>
+      {peerActive && (
+        <PeerConnection
+          files={workspace.files}
+          documents={liveDocuments}
+          repository={workspace.githubBase && repository?.id === workspace.githubBase.repository.id
+            ? { name: repository.full_name, branch: workspace.githubBase.branch, private: repository.private }
+            : null}
+          prepareRepository={!user ? preparePeerRepository : undefined}
+          loadingError={liveDocumentError}
+          visible={peerVisible}
+          onHide={() => setPeerVisible(false)}
+          onClose={() => { setPeerActive(false); setPeerVisible(false); }}
+        />
+      )}
       {dialog && (
         <div
           className="dialog-backdrop"
@@ -1110,15 +1334,15 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
                 event.preventDefault();
                 setDialog(null);
               } else if (event.key === "Tab") {
-                const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-                if (!buttons.length) {
+                const controls = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button:not(:disabled), input:not(:disabled)"));
+                if (!controls.length) {
                   event.preventDefault();
-                } else if (event.shiftKey && document.activeElement === buttons[0]) {
+                } else if (event.shiftKey && document.activeElement === controls[0]) {
                   event.preventDefault();
-                  buttons[buttons.length - 1].focus();
-                } else if (!event.shiftKey && document.activeElement === buttons[buttons.length - 1]) {
+                  controls[controls.length - 1].focus();
+                } else if (!event.shiftKey && document.activeElement === controls[controls.length - 1]) {
                   event.preventDefault();
-                  buttons[0].focus();
+                  controls[0].focus();
                 }
               }
             }}
@@ -1160,6 +1384,62 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
                 </div>
                 {syncError && <p className="auth-error" role="alert">{syncError}</p>}
               </>
+            ) : dialog.type === "merge" ? (
+              <>
+                <h2 id="dialog-title">GitHub branch moved</h2>
+                <p className="dialog-description">
+                  The branch has newer changes. Unchanged files and one-sided edits will be combined;
+                  choose which version to keep for each file changed on both sides.
+                </p>
+                <div className="branch-merge-conflicts" aria-label="Files with conflicting changes">
+                  {mergeConflicts.length ? mergeConflicts.map((path) => {
+                    const localFile = dialog.localFiles.find((file) => file.path === path);
+                    const remoteFile = dialog.remoteBase.files.find((file) => file.path === path);
+                    return (
+                      <fieldset className="branch-merge-file" key={path}>
+                        <legend>{path}</legend>
+                        <div className="branch-merge-previews">
+                          <div>
+                            <strong>Local</strong>
+                            <pre>{mergePreview(localFile, "Deleted locally")}</pre>
+                          </div>
+                          <div>
+                            <strong>GitHub</strong>
+                            <pre>{mergePreview(remoteFile, "Deleted on GitHub")}</pre>
+                          </div>
+                        </div>
+                        <label>
+                          <input
+                            type="radio"
+                            name={`merge-${path}`}
+                            checked={dialog.choices[path] === "local"}
+                            onChange={() => setDialog((current) =>
+                              current?.type === "merge"
+                                ? { ...current, error: undefined, choices: { ...current.choices, [path]: "local" } }
+                                : current,
+                            )}
+                          />
+                          Keep my version
+                        </label>
+                        <label>
+                          <input
+                            type="radio"
+                            name={`merge-${path}`}
+                            checked={dialog.choices[path] === "remote"}
+                            onChange={() => setDialog((current) =>
+                              current?.type === "merge"
+                                ? { ...current, error: undefined, choices: { ...current.choices, [path]: "remote" } }
+                                : current,
+                            )}
+                          />
+                          Use GitHub version
+                        </label>
+                      </fieldset>
+                    );
+                  }) : <p>No file-level conflicts. The remote changes can be merged automatically.</p>}
+                </div>
+                {dialog.error && <p className="auth-error" role="alert">{dialog.error}</p>}
+              </>
             ) : (
               <>
                 <h2 id="dialog-title">Start fresh?</h2>
@@ -1180,10 +1460,14 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
               </button>
               <button
                 type="submit"
-                className={dialog.type === "sync" ? "save-version-button" : "dialog-danger-button"}
-                disabled={syncing || Boolean(dialog.type === "sync" && !dialog.message.trim()) || Boolean(syncChanges && !syncChanges.added.length && !syncChanges.modified.length && !syncChanges.deleted.length)}
+                className={dialog.type === "reset" ? "dialog-danger-button" : "save-version-button"}
+                disabled={syncing ||
+                  (dialog.type === "sync" && (!dialog.message.trim() || Boolean(syncChanges && !syncChanges.added.length && !syncChanges.modified.length && !syncChanges.deleted.length))) ||
+                  (dialog.type === "merge" && mergeConflicts.some((path) => !dialog.choices[path]))}
               >
-                {dialog.type === "sync" ? syncing ? "Syncing…" : "Commit changes" : "Start fresh"}
+                {dialog.type === "sync"
+                  ? syncing ? "Syncing…" : "Commit changes"
+                  : dialog.type === "merge" ? "Apply merge" : "Start fresh"}
               </button>
             </div>
           </form>

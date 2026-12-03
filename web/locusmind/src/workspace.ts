@@ -91,6 +91,63 @@ export type WorkspaceFile = z.infer<typeof fileSchema>;
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type GithubBase = z.infer<typeof githubBaseSchema>;
+export type GithubMergeChoice = "local" | "remote";
+
+export function mergeGithubBranch(
+  baseFiles: WorkspaceFile[],
+  localFiles: WorkspaceFile[],
+  remoteFiles: WorkspaceFile[],
+  choices: Record<string, GithubMergeChoice> = {},
+  folders: string[] = [],
+): { files: WorkspaceFile[]; conflicts: string[] } {
+  const base = new Map(baseFiles.map((file) => [file.path, file]));
+  const local = new Map(localFiles.map((file) => [file.path, file]));
+  const remote = new Map(remoteFiles.map((file) => [file.path, file]));
+  const paths = [...new Set([...base.keys(), ...local.keys(), ...remote.keys()])].sort();
+  const files: WorkspaceFile[] = [];
+  const conflicts: string[] = [];
+
+  function sameContent(left: WorkspaceFile | undefined, right: WorkspaceFile | undefined): boolean {
+    return left === undefined
+      ? right === undefined
+      : right !== undefined && left.content === right.content && left.type === right.type;
+  }
+
+  for (const path of paths) {
+    const baseFile = base.get(path);
+    const localFile = local.get(path);
+    const remoteFile = remote.get(path);
+    let selected: WorkspaceFile | undefined;
+
+    if (sameContent(localFile, baseFile)) selected = remoteFile;
+    else if (sameContent(remoteFile, baseFile) || sameContent(localFile, remoteFile)) selected = localFile;
+    else {
+      conflicts.push(path);
+      selected = choices[path] === "remote" ? remoteFile : localFile;
+    }
+
+    if (selected) {
+      files.push({
+        ...selected,
+        id: localFile?.id ?? selected.id,
+      });
+    }
+  }
+
+  const filePaths = new Set(files.map((file) => file.path));
+  for (const path of filePaths) {
+    if (folders.includes(path) || folders.some((folder) => folder.startsWith(`${path}/`))) {
+      throw new Error(`The merge would make "${path}" both a file and a folder. Rename or remove the local folder before merging.`);
+    }
+    for (let parent = getFolderPath(path); parent; parent = getFolderPath(parent)) {
+      if (filePaths.has(parent)) {
+        throw new Error(`The merge would make "${parent}" both a file and a folder. Resolve the path conflict before merging.`);
+      }
+    }
+  }
+
+  return { files, conflicts };
+}
 
 export function getWorkspaceFileType(path: string): WorkspaceFile["type"] {
   const lower = path.toLowerCase();

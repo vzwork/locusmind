@@ -5,7 +5,10 @@ import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
 import { python } from "@codemirror/lang-python";
+import { yCollab } from "y-codemirror.next";
 import type { CSSProperties } from "react";
+import type { Awareness } from "y-protocols/awareness";
+import type * as Y from "yjs";
 
 type Props = {
   id?: string;
@@ -13,6 +16,9 @@ type Props = {
   value: string;
   onChange: (value: string) => void;
   style?: CSSProperties;
+  className?: string;
+  collaborativeText?: Y.Text;
+  awareness?: Awareness;
 };
 
 function languageForPath(path: string) {
@@ -28,16 +34,31 @@ function languageForPath(path: string) {
   return undefined;
 }
 
-export function CodeEditor({ id, path, value, onChange, style }: Props) {
+export function CodeEditor({
+  id,
+  path,
+  value,
+  onChange,
+  style,
+  className,
+  collaborativeText,
+  awareness,
+}: Props) {
   const language = languageForPath(path);
+  const extensions = [
+    ...(language ? [language] : []),
+    ...(collaborativeText && awareness
+      ? [yCollab(collaborativeText, awareness)]
+      : []),
+  ];
   return (
     <CodeMirror
-      className="code-editor"
+      className={`code-editor${className ? ` ${className}` : ""}`}
       id={id}
       style={style}
       value={value}
-      extensions={language ? [language] : []}
-      onChange={onChange}
+      extensions={extensions}
+      onChange={collaborativeText ? undefined : onChange}
       basicSetup={{ lineNumbers: true, foldGutter: true, highlightActiveLine: true }}
       aria-label={`Editor for ${path}`}
     />

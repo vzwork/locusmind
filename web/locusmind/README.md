@@ -11,8 +11,8 @@ pnpm dev
 ```
 
 Run `pnpm build` to type-check and create a production build.
-Run `node --test tests/github.test.mjs` with Node.js 24 or newer to test the
-repository-selection data flow.
+Run `node --test --test-concurrency=1 tests/*.test.mjs` with Node.js 24 or newer to test editor,
+repository, merge, and peer-sync behavior.
 
 ## Firebase Hosting
 
@@ -102,14 +102,57 @@ the comparison base; previously deleted local files remain deleted. Import is re
 Use the branch selector to switch branches or create a branch from the current
 commit. Switching is disabled while there are uncommitted repository changes.
 Use **Sync to GitHub** to review additions, modifications, and deletions, enter
-a commit message, and commit them to the selected repository branch. The sync preserves
-other repository files and refuses to proceed if the branch has changed since
-the import or if a path conflicts with a non-regular file. Reselect the
-repository and review the resulting changes before retrying. For an empty
+a commit message, and commit them to the selected repository branch. The sync
+reads open files from their live Yjs documents when it starts. If the branch
+moved since import, locusmind fetches the new branch state, merges one-sided
+changes, and asks you to choose local or GitHub versions for files changed on
+both sides. It refuses to overwrite non-regular GitHub files. For an empty
 repository, all new files are included in one Git Data commit. Protected
 branches, missing write permissions, expired authorization, and GitHub rate
-limits are reported with recovery guidance. Changes made locally during a sync
-remain in the workspace and are not included in that commit.
+limits are reported with recovery guidance. Edits made after a sync starts stay
+uncommitted in the workspace.
+
+## Live documents (Phase 2)
+
+Every open editor tab has a Yjs document. Code and Markdown editors use the
+CodeMirror Yjs binding; Excalidraw content is also kept in a Y.Text document.
+Yjs updates are persisted in IndexedDB and synchronized between tabs in the
+same browser. Workspace file data remains available through the existing
+browser workspace storage.
+
+For one-to-one live sync between browsers, use **Connect peer**:
+
+1. Both people open their workspaces. The host chooses **Host workspace** and
+   creates an offer; the joiner chooses **Join workspace**, pastes the offer,
+   and creates an answer. If the host selected a repository, its name and branch
+   are included in the offer. A guest imports that public repository and branch
+   before creating the answer. Private repositories require GitHub sign-in and
+   must be opened by the signed-in joiner.
+   Import preserves existing local files. Switching branches is blocked when
+   there are uncommitted changes and replaces the previous branch's tracked files.
+2. The joiner sends the answer to the host, who pastes it and selects
+   **Connect**. Exchange both codes privately over a trusted channel.
+3. The joiner reviews the differing matching files and explicitly accepts the
+   host's current versions. This replaces the joiner's contents for those
+   files. Files without matching paths and types are left untouched.
+
+The connection uses WebRTC without a sync or signaling server. STUN and TURN
+can be configured in the connection panel; credentials stay in memory and are
+not saved. Without STUN/TURN, connections may be limited to reachable local
+networks. STUN services see network addresses; TURN may relay encrypted
+traffic. Connection codes can expose network addresses and must only be shared
+with trusted peers. Possession of the codes grants editing access: GitHub
+repository permissions are not checked.
+
+Changes to matching Markdown, code, and Excalidraw files synchronize while the
+connection is active. Different drawing shapes can merge; concurrent changes
+to the same shape resolve to one complete version. File and folder creation,
+deletion, and renaming are not synchronized; changing the workspace file list
+disconnects the peer. Encoded protocol messages are limited to 32 MB.
+
+Edits are saved locally, not checkpointed on a server. After a disconnect,
+exchange new codes and review the host's files again; offline changes are not
+automatically merged. Each person still commits using their own GitHub access.
 
 ## Current scope
 

@@ -97,13 +97,23 @@ Make the app a useful GitHub file editor for one person.
 
 Move every open file onto Yjs while the app is still single-player, so multi-user later is just more people joining the same documents.
 
-- [ ] Load each opened file into a Yjs document, bound to CodeMirror with `y-codemirror.next`
-- [ ] Persist uncommitted edits in the browser with IndexedDB
-- [ ] Stand up a sync server (Hocuspocus or y-websocket) with server-side checkpoints
-- [ ] Commit from the live state: read each document's current text and commit it to GitHub
-- [ ] Detect when the branch moved on GitHub under uncommitted edits, and offer a merge
+- [x] Load each opened file into a Yjs document, bound to CodeMirror with `y-codemirror.next`
+- [x] Persist uncommitted edits in the browser with IndexedDB
+- [x] Connect matching files peer-to-peer with manual WebRTC signaling; retain local-only checkpoints
+- [x] Commit from the live state: read each document's current text and commit it to GitHub
+- [x] Detect when the branch moved on GitHub under uncommitted edits, and offer a merge
 
 **Done when:** edits survive a reload and sync across two browser tabs.
+
+**Implementation:** Open tabs use Yjs documents persisted through IndexedDB.
+Tabs in the same browser synchronize locally. Two peers can exchange connection
+codes manually and synchronize matching files over WebRTC, optionally using
+user-configured STUN/TURN. The joining peer must accept replacement of
+conflicting local contents. Offers include the host's repository and branch;
+guests import public repositories before joining. There are no server
+checkpoints or GitHub access checks for the peer connection. GitHub sync reads live document text, detects
+a moved branch and offers a file-level merge; conflicting files require choosing
+the local or GitHub version.
 
 ## Phase 3: Multi-user sessions
 
@@ -130,6 +140,9 @@ Bring diagrams and notebooks into the same session, on the same sync layer.
 - [ ] Notebooks (`.ipynb`) rendered and co-edited, with cell execution added in Phase 5
 - [ ] Strip notebook outputs before committing, to keep git history small
 - [ ] Split views: a diagram or notebook beside a code file
+
+The manual two-peer connection supports matching Excalidraw files at the shape
+level; full session features and access controls remain pending.
 
 **Done when:** a diagram and a notebook are co-edited beside the code in one session.
 

@@ -14,6 +14,15 @@ export type GithubRepository = z.infer<typeof githubRepositorySchema>;
 
 export class GithubAuthorizationError extends Error {}
 
+export class GithubBranchChangedError extends Error {
+  readonly remoteBase: GithubBase;
+
+  constructor(remoteBase: GithubBase) {
+    super("The GitHub branch moved while you had uncommitted changes. Review the merge before syncing.");
+    this.remoteBase = remoteBase;
+  }
+}
+
 const textFileExtensions = new Set([
   ".md", ".markdown", ".txt", ".json", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
   ".py", ".html", ".htm", ".css", ".scss", ".sass", ".less", ".yaml", ".yml", ".toml",
@@ -361,6 +370,21 @@ export async function syncGithubWorkspace(
     }
     return response.json();
   }
+  async function loadRemoteBase(): Promise<GithubBase> {
+    const remote = await importGithubRepository(base.repository, token, signal, base.branch);
+    return { ...base, commit: remote.commit, files: remote.files };
+  }
+  async function getHead(): Promise<string | null> {
+    try {
+      return z.object({ object: z.object({ sha: z.string().min(1) }) })
+        .parse(await request(`/git/ref/heads/${encodeURIComponent(base.branch)}`))
+        .object.sha;
+    } catch (error) {
+      if (error instanceof EmptyGithubRepositoryError) return null;
+      throw error;
+    }
+  }
+
   const changes = getGithubSyncChanges(base, files);
   if (!changes.added.length && !changes.modified.length && !changes.deleted.length) {
     throw new Error("There are no workspace changes to sync.");
@@ -371,16 +395,9 @@ export async function syncGithubWorkspace(
   if (metadata.id !== base.repository.id) {
     throw new Error("The selected repository changed. Reselect the repository before syncing.");
   }
-  const refPath = `/git/ref/heads/${encodeURIComponent(base.branch)}`;
-  let head: string | null;
-  try {
-    head = z.object({ object: z.object({ sha: z.string().min(1) }) }).parse(await request(refPath)).object.sha;
-  } catch (error) {
-    if (!(error instanceof EmptyGithubRepositoryError)) throw error;
-    head = null;
-  }
+  const head = await getHead();
   if (head !== base.commit) {
-    throw new Error("The GitHub branch changed since import. Reselect the repository and review changes before syncing.");
+    throw new GithubBranchChangedError(await loadRemoteBase());
   }
   if (!base.commit) {
     if (base.files.length || changes.added.length !== files.length || !files.length ||
@@ -408,8 +425,21 @@ export async function syncGithubWorkspace(
       await request("/git/refs", "POST", { ref: `refs/heads/${base.branch}`, sha: commit.sha });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not initialize the GitHub branch.";
+      if (error instanceof GithubBranchChangedError) throw error;
       if (error instanceof GithubAuthorizationError) {
         throw new GithubAuthorizationError(`The commit was created, but the branch was not initialized. ${message} Refresh the repository before retrying.`);
+      }
+      let currentHead: string | null;
+      try {
+        currentHead = await getHead();
+      } catch (verificationError) {
+        const verificationMessage = verificationError instanceof Error
+          ? verificationError.message
+          : "GitHub returned an unknown error.";
+        throw new Error(`${message} Could not verify whether the branch was initialized: ${verificationMessage}`);
+      }
+      if (currentHead !== null) {
+        throw new GithubBranchChangedError(await loadRemoteBase());
       }
       throw new Error(`The commit was created, but the branch was not initialized. ${message} Refresh the repository before retrying.`);
     }
@@ -467,16 +497,31 @@ export async function syncGithubWorkspace(
       parents: [base.commit],
     }),
   );
-  const latest = z.object({ object: z.object({ sha: z.string().min(1) }) }).parse(await request(refPath));
-  if (latest.object.sha !== base.commit) {
-    throw new Error("The GitHub branch changed during sync. Reselect the repository and review changes before syncing.");
+  if (await getHead() !== base.commit) {
+    throw new GithubBranchChangedError(await loadRemoteBase());
   }
   try {
     await request(`/git/refs/heads/${encodeURIComponent(base.branch)}`, "PATCH", { sha: commit.sha, force: false });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not update the GitHub branch.";
+    if (error instanceof GithubBranchChangedError) throw error;
     if (error instanceof GithubAuthorizationError) {
       throw new GithubAuthorizationError(`${message} Check GitHub before retrying; the update may have completed.`);
+    }
+    let currentHead: string | null;
+    try {
+      currentHead = await getHead();
+    } catch (verificationError) {
+      const verificationMessage = verificationError instanceof Error
+        ? verificationError.message
+        : "GitHub returned an unknown error.";
+      throw new Error(
+        `${message} The branch may have changed or be protected. Check GitHub before retrying. ` +
+        `Could not verify whether the branch moved: ${verificationMessage}`,
+      );
+    }
+    if (currentHead !== base.commit) {
+      throw new GithubBranchChangedError(await loadRemoteBase());
     }
     throw new Error(`${message} Check GitHub before retrying; the update may have completed.`);
   }

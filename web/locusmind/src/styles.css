@@ -585,6 +585,62 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.branch-merge-conflicts {
+  display: grid;
+  gap: 10px;
+  max-height: 280px;
+  overflow: auto;
+  color: #454958;
+  font-size: 12px;
+}
+
+.branch-merge-file {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e9eaf0;
+  border-radius: 7px;
+}
+
+.branch-merge-file legend {
+  max-width: 100%;
+  padding: 0 4px;
+  overflow-wrap: anywhere;
+  color: #55518d;
+  font-weight: 600;
+}
+
+.branch-merge-previews {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.branch-merge-previews strong {
+  color: #777b89;
+  font-size: 10px;
+}
+
+.branch-merge-previews pre {
+  max-height: 100px;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 7px;
+  border-radius: 5px;
+  background: #f7f7fa;
+  font: 10px/1.5 "DM Mono", monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.branch-merge-file label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
 .commit-message {
   display: grid;
   gap: 6px;
@@ -1298,10 +1354,13 @@ select:focus-visible {
   padding: 0;
 }
 
-.document-shell-split .markdown-editor,
+.document-shell-split .markdown-code-editor,
 .document-shell-split .markdown-preview {
   min-width: 0;
   min-height: 0;
+}
+
+.document-shell-split .markdown-code-editor .cm-content {
   padding-right: 24px;
   padding-left: 24px;
 }
@@ -1360,31 +1419,6 @@ select:focus-visible {
   box-shadow: 0 1px 3px #20233a14;
 }
 
-.markdown-editor {
-  display: block;
-  flex: 1;
-  width: 100%;
-  min-height: 240px;
-  padding: 16px 0 24px;
-  resize: none;
-  border: 0;
-  outline: 0;
-  color: #454a59;
-  background: #fff;
-  font-family: "DM Mono", monospace;
-  font-size: 12px;
-  line-height: 1.95;
-  tab-size: 2;
-}
-
-.markdown-editor:focus-visible {
-  outline: 0;
-}
-
-.markdown-editor::placeholder {
-  color: #b8bbc4;
-}
-
 .code-editor {
   overflow: hidden;
   flex: 1;
@@ -1403,6 +1437,15 @@ select:focus-visible {
 .code-editor .cm-scroller {
   font-family: "DM Mono", monospace;
   line-height: 1.8;
+}
+
+.markdown-code-editor .cm-scroller {
+  line-height: 1.95;
+}
+
+.markdown-code-editor .cm-content {
+  padding-top: 16px;
+  padding-bottom: 24px;
 }
 
 .code-editor .cm-gutters {
@@ -1669,6 +1712,48 @@ select:focus-visible {
   border-radius: 13px;
   background: #fff;
   box-shadow: 0 20px 60px #17182733;
+}
+
+.peer-panel {
+  position: fixed;
+  z-index: 4;
+  top: 65px;
+  right: 12px;
+  width: min(460px, calc(100vw - 24px));
+}
+
+.peer-panel[hidden] {
+  display: none;
+}
+
+.peer-dialog {
+  width: 100%;
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+}
+
+.peer-dialog .dialog-label {
+  margin: 12px 0;
+}
+
+.peer-dialog textarea {
+  width: 100%;
+  min-height: 65px;
+  padding: 8px;
+  border: 1px solid #e5e6ed;
+  border-radius: 7px;
+  resize: vertical;
+  overflow-wrap: anywhere;
+}
+
+.peer-review {
+  font-size: 12px;
+}
+
+.peer-review ul {
+  max-height: 120px;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .dialog-close {
@@ -1951,7 +2036,7 @@ select:focus-visible {
     padding: 0;
   }
 
-  .document-shell-split .markdown-editor,
+  .document-shell-split .markdown-code-editor .cm-content,
   .document-shell-split .markdown-preview {
     padding-right: 12px;
     padding-left: 12px;

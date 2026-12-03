@@ -2,6 +2,10 @@
 
 Nov 23, 2026 · @Vladislav Zakharov
 
+This is an architectural proposal, not a description of the current
+implementation. The current two-peer WebRTC sync and its limitations are
+documented in [the app README](web/locusmind/README.md#live-documents-phase-2).
+
 ## Overview
 
 locusmind is a web app for organizing thoughts in markdown notes and Excalidraw drawings. It stores everything in a GitHub repo, supports live shared sessions, and includes an AI assistant that works inside the files. It is hosted on Firebase.
