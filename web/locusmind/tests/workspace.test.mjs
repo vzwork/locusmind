@@ -51,3 +51,23 @@ test("branch merge keeps one-sided edits and reports concurrent file changes", a
     await server.close();
   }
 });
+
+test("generic files are created without an automatic extension", async () => {
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL("..", import.meta.url)),
+    optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  try {
+    const { createFile, getUniquePath } = await server.ssrLoadModule("/src/workspace.ts");
+    const path = getUniquePath([], "code");
+    assert.equal(path, "Untitled");
+    assert.equal(createFile("code", path).path, "Untitled");
+    assert.equal(getUniquePath([{ id: "file", path, type: "code" }], "code"), "Untitled 2");
+    assert.equal(createFile("markdown", "notes/Untitled").path, "notes/Untitled.md");
+  } finally {
+    await server.close();
+  }
+});

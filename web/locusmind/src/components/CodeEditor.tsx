@@ -1,4 +1,4 @@
-import CodeMirror from "@uiw/react-codemirror";
+import CodeMirror, { EditorView } from "@uiw/react-codemirror";
 import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import { javascript } from "@codemirror/lang-javascript";
@@ -47,6 +47,7 @@ export function CodeEditor({
   const language = languageForPath(path);
   const extensions = [
     ...(language ? [language] : []),
+    EditorView.lineWrapping,
     ...(collaborativeText && awareness
       ? [yCollab(collaborativeText, awareness)]
       : []),

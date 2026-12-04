@@ -1242,9 +1242,11 @@ function WorkspaceApp({ user, githubToken, authError, onReconnect, onAuthorizati
                 )}
                 {activeFile.type === "markdown" && viewMode !== "edit" && (
                   <div className="markdown-preview">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {activeFile.content || "*Nothing to preview yet.*"}
-                    </ReactMarkdown>
+                    <div className="markdown-preview-content">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {activeFile.content || "*Nothing to preview yet.*"}
+                      </ReactMarkdown>
+                    </div>
                   </div>
                 )}
               </>

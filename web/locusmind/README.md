@@ -161,8 +161,9 @@ and downloading workspace files. Markdown uses a text editor with a rendered
 preview. Code files use CodeMirror 6, with language support for
 JavaScript/TypeScript, Python, HTML, CSS, and JSON. Drawings use the Excalidraw canvas. Users can
 continue as a guest or authenticate with GitHub through Firebase Auth.
-For Markdown, **Split** shows the editor and live preview side by side. Drag
-the divider to resize them, or focus it and use the arrow keys (Shift for
+Text editor lines wrap to fit, including Markdown in **Edit** and **Split** views.
+**Split** shows the editor and live preview side by side. Drag the divider to
+resize them, or focus it and use the arrow keys (Shift for
 larger steps, Home/End for the limits).
 Workspace data is validated with Zod and stored in local storage, separately
 for guests and each signed-in account on that browser. Authentication and import

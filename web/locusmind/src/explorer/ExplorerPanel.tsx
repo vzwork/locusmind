@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Circle, FileCode2, FilePlus2, FolderPlus, PencilRuler, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Circle, FilePlus2, FolderPlus, PencilRuler, RefreshCw, Search, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getFileName, getGithubChanges, type Workspace, type WorkspaceFile } from "../workspace";
 import type { EditorTab } from "../app/editorSlice";
@@ -134,33 +134,25 @@ export function ExplorerPanel({
         <div className="section-actions">
           <button
             className="icon-button small-icon"
-            onClick={() => { setExplorerExpanded(true); onCreateFile("markdown"); }}
-            aria-label="Create note"
-            title="Create note"
+            onClick={() => { setExplorerExpanded(true); onCreateFile("code"); }}
+            aria-label="Create file"
+            data-tooltip="Create file"
           >
             <FilePlus2 size={15} />
           </button>
           <button
             className="icon-button small-icon"
             onClick={() => { setExplorerExpanded(true); onCreateFile("excalidraw"); }}
-            aria-label="Create drawing"
-            title="Create drawing"
+            aria-label="Create diagram"
+            data-tooltip="Create diagram"
           >
             <PencilRuler size={15} />
           </button>
           <button
             className="icon-button small-icon"
-            onClick={() => { setExplorerExpanded(true); onCreateFile("code"); }}
-            aria-label="Create code file"
-            title="Create code file"
-          >
-            <FileCode2 size={15} />
-          </button>
-          <button
-            className="icon-button small-icon"
             onClick={() => { setExplorerExpanded(true); onCreateFolder(); }}
             aria-label="Create folder"
-            title="Create folder"
+            data-tooltip="Create folder"
           >
             <FolderPlus size={15} />
           </button>

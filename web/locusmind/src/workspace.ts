@@ -300,8 +300,8 @@ export function createFile(
   path: string,
 ): WorkspaceFile {
   const normalizedPath = path.trim().replace(/^\/+|\/+$/g, "");
-  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : ".ts";
-  const finalPath = normalizedPath.endsWith(extension)
+  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : "";
+  const finalPath = !extension || normalizedPath.endsWith(extension)
     ? normalizedPath
     : `${normalizedPath}${extension}`;
 
@@ -336,7 +336,7 @@ export function getUniquePath(
   parent?: string,
 ): string {
   const folder = parent ?? (type === "markdown" ? "notes" : type === "excalidraw" ? "drawings" : "");
-  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : ".ts";
+  const extension = type === "markdown" ? ".md" : type === "excalidraw" ? ".excalidraw" : "";
   const existing = new Set([...folders, ...files.map((file) => file.path)]);
   const prefix = folder ? `${folder}/` : "";
   let index = 1;

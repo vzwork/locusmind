@@ -103,7 +103,8 @@ export function useExplorerActions({
     if (!name) return "A file name cannot be empty.";
 
     const hasExtension = /\.[^./]+$/.test(name);
-    const currentExtension = file.path.match(/\.[^./]+$/)?.[0] ?? (file.type === "markdown" ? ".md" : ".ts");
+    const currentExtension = file.path.match(/\.[^./]+$/)?.[0] ??
+      (file.type === "markdown" ? ".md" : file.type === "excalidraw" ? ".excalidraw" : "");
     const requestedName = hasExtension ? name : `${name}${currentExtension}`;
     const type = getWorkspaceFileType(requestedName);
     const normalizedName = type === "markdown"

@@ -215,6 +215,7 @@ select:focus-visible {
 
 .sidebar {
   position: sticky;
+  z-index: 1;
   top: 0;
   display: flex;
   flex: 0 0 264px;
@@ -696,14 +697,44 @@ select:focus-visible {
 }
 
 .section-actions {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex: 0 0 auto;
   gap: 1px;
 }
 
 .small-icon {
+  position: relative;
   width: 25px;
   height: 25px;
+}
+
+.small-icon[data-tooltip]::after {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 50%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: #fff;
+  background: #272a38;
+  content: attr(data-tooltip);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-50%);
+  transition: opacity 120ms ease, visibility 120ms ease;
+}
+
+.small-icon[data-tooltip]:hover::after,
+.small-icon[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
 }
 
 .search-field {
@@ -1334,9 +1365,9 @@ select:focus-visible {
   overflow: hidden;
   flex: 1;
   flex-direction: column;
-  width: min(100%, 1030px);
-  margin: 0 auto;
-  padding: 0 64px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
 }
 
 .document-shell-drawing,
@@ -1362,7 +1393,6 @@ select:focus-visible {
 
 .document-shell-split .markdown-code-editor .cm-content {
   padding-right: 24px;
-  padding-left: 24px;
 }
 
 .split-divider {
@@ -1463,7 +1493,17 @@ select:focus-visible {
   line-height: 1.8;
 }
 
-.markdown-preview > :first-child {
+.markdown-preview-content {
+  width: min(100%, 1030px);
+  margin: 0 auto;
+  padding: 0 64px;
+}
+
+.document-shell-split .markdown-preview-content {
+  padding: 0 24px;
+}
+
+.markdown-preview-content > :first-child {
   margin-top: 0;
 }
 
@@ -1971,13 +2011,8 @@ select:focus-visible {
     padding: 0 22px;
   }
 
-  .document-shell {
+  .markdown-preview-content {
     padding: 0 36px;
-  }
-
-  .document-shell-split,
-  .document-shell-code {
-    padding: 0;
   }
 }
 
@@ -2027,19 +2062,16 @@ select:focus-visible {
     display: none;
   }
 
-  .document-shell {
+  .markdown-preview-content {
     padding: 0 20px;
   }
 
-  .document-shell-split,
-  .document-shell-code {
-    padding: 0;
+  .document-shell-split .markdown-code-editor .cm-content {
+    padding-right: 12px;
   }
 
-  .document-shell-split .markdown-code-editor .cm-content,
-  .document-shell-split .markdown-preview {
-    padding-right: 12px;
-    padding-left: 12px;
+  .document-shell-split .markdown-preview-content {
+    padding: 0 12px;
   }
 
   .storage-alert {
